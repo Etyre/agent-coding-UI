@@ -152,14 +152,20 @@ function run(bin, args, { input, cwd } = {}) {
       return resolve({ code: null, out, err: e.message });
     }
     const timer = setTimeout(() => child.kill(), 45000);
-    child.stdout.on('data', (b) => (out += b.toString('utf8')));
-    child.stderr.on('data', (b) => (err += b.toString('utf8')));
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => (out += chunk));
+    child.stderr.on('data', (chunk) => (err += chunk));
     child.on('error', (e) => resolve({ code: null, out, err: e.message }));
     child.on('close', (code) => {
       clearTimeout(timer);
       resolve({ code, out, err });
     });
-    if (input != null) child.stdin.end(input);
+    if (input != null) {
+      // A child that exits without reading its input must not crash the app.
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
   });
 }
 
@@ -182,10 +188,17 @@ async function askClaude(system, prompt) {
 // Hand the exchange to the shared inbox. Exit 3 means the model contacted Eli
 // (recorded and notified there); anything else means carry on.
 async function contactedEli(system, prompt, reply) {
+  // When the checker cannot run, look for the marker here: a message must
+  // never be lost, even if it cannot be recorded properly.
+  const markerInReply = () => {
+    if (!/^\s*@ELI:/m.test(reply)) return false;
+    log(`emoji: reply contains @ELI: but could not be recorded; stopping. Reply: ${reply.trim().slice(0, 500)}`);
+    return true;
+  };
   const py = findPython();
   if (!py) {
     log('emoji: python3 not found; cannot run llm_contact check');
-    return false;
+    return markerInReply();
   }
   const payload = JSON.stringify({
     app: APP_NAME,
@@ -201,13 +214,8 @@ async function contactedEli(system, prompt, reply) {
     return true;
   }
   if (code !== 0) {
-    // The checker itself failed, so fall back to looking for the marker here;
-    // a message must never be lost, even if it cannot be recorded properly.
     log(`emoji: llm_contact check exited ${code}: ${(err || out).trim().slice(0, 300)}`);
-    if (/^\s*@ELI:/m.test(reply)) {
-      log(`emoji: reply contains @ELI: but could not be recorded; stopping. Reply: ${reply.trim().slice(0, 500)}`);
-      return true;
-    }
+    return markerInReply();
   }
   return false;
 }
@@ -219,20 +227,32 @@ async function suggestEmoji({ cwd, project, taken = [] } = {}) {
   const system = systemPrompt();
   if (!system) return null;
   const avoid = taken.filter(isSingleEmoji);
-  const prompt =
+  const basePrompt =
     `Pick one emoji to serve as the icon for the software project "${project || path.basename(root)}".` +
     (avoid.length ? ` It must not be any of these, which are already in use: ${avoid.join(' ')}.` : '') +
     `\n\n${describeDirectory(root)}`;
-  const reply = await askClaude(system, prompt);
-  if (!reply) return null;
-  if (await contactedEli(system, prompt, reply)) return null;
-  const emoji = reply.trim().replace(/^[`'"\s]+|[`'"\s.]+$/g, '');
-  if (!isSingleEmoji(emoji) || avoid.includes(emoji)) {
-    log(`emoji: unusable reply for ${project || root}: ${JSON.stringify(reply.trim().slice(0, 80))}`);
-    return null;
+  // The model sometimes answers with an emoji from the "already in use" list.
+  // Left at that, the project would be asked about again on every launch and
+  // get the same answer; so say which pick was taken and ask once more.
+  let takenPick = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const prompt = takenPick ? `${basePrompt}\n\nYour first pick, ${takenPick}, is already in use by another project. Please pick a different emoji.` : basePrompt;
+    const reply = await askClaude(system, prompt);
+    if (!reply) return null;
+    if (await contactedEli(system, prompt, reply)) return null;
+    const emoji = reply.trim().replace(/^[`'"\s]+|[`'"\s.]+$/g, '');
+    if (!isSingleEmoji(emoji)) {
+      log(`emoji: unusable reply for ${project || root}: ${JSON.stringify(reply.trim().slice(0, 80))}`);
+      return null;
+    }
+    if (!avoid.includes(emoji)) {
+      log(`emoji: ${project || root} -> ${emoji}`);
+      return emoji;
+    }
+    log(`emoji: ${emoji} for ${project || root} is already in use${attempt ? '; keeping the placeholder' : '; asking once more'}`);
+    takenPick = emoji;
   }
-  log(`emoji: ${project || root} -> ${emoji}`);
-  return emoji;
+  return null;
 }
 
 module.exports = { suggestEmoji, findRepoRoot, isSingleEmoji };
