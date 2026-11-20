@@ -54,7 +54,9 @@ with a single fresh terminal.
 
 Each entry is named after the project the shell is in: the git repo that
 contains the current directory, or the folder itself if it isn't inside a
-repo. The name follows along as you `cd`, until you rename the terminal by
+repo. A second terminal in the same project gets a number ("agent-coding 2"),
+and that name stays with the terminal across reloads and reordering. The name
+follows along as you `cd` to another project, until you rename the terminal by
 hand (⌘R), which pins it. Below the name is the program currently running,
 so a terminal running `claude` is labelled as such.
 
@@ -121,7 +123,8 @@ font size are remembered between launches.
 field. What you type is saved as a draft on every keystroke, keyed by
 terminal, so a ⌘⇧R reload mid-edit brings the half-typed name back. The draft
 is cleared when you press Enter or click away (both commit) or press Escape
-(discard).
+(discard). While the field has the keyboard, ⌘X, ⌘C, ⌘V and ⌘A act on it and
+not on the terminal.
 
 ### Sending images to Claude
 
@@ -148,7 +151,7 @@ is cleared when you press Enter or click away (both commit) or press Escape
 | Copy selection (or send ^C if nothing selected) | ⌘C |
 | Paste (text, or a screenshot from the clipboard) | ⌘V |
 | Newline in the Claude Code input box without submitting | ⇧↩ |
-| Clear terminal | ⌘K |
+| Clear terminal (at a shell prompt the cleared output is gone for good; under a running program it returns on reload) | ⌘K |
 | Font size | ⌘= / ⌘- / ⌘0 |
 | Reload the UI (terminals keep running) | ⌘⇧R |
 | Relaunch the app (terminals keep running) | ⌘⌥R |
@@ -166,12 +169,13 @@ is cleared when you press Enter or click away (both commit) or press Escape
 | `src/renderer/index.html` | The page: sidebar, title bar, terminal pane. |
 | `src/renderer/renderer.js` | The UI: xterm.js terminals, sidebar state and ordering, attention tracking, emoji display, rename drafts. |
 | `src/renderer/styles.css` | Styling, light and dark. |
+| `test/ui.js` | UI regression test (`npm run test-ui`): the real app with its own scratch host and an offscreen window. |
 | `build/icon.svg` | Source of the app icon. |
 | `build/render-icon.js` | Renders `icon.svg` to `icon.png` with Electron (`npx electron build/render-icon.js`). |
 | `build/sign.sh` | Signs an app bundle with the keychain's code-signing certificate (ad hoc if there is none); `install_app` runs it on the copy in `/Applications`. |
 | `build/make-icns.sh` | Turns `icon.png` into `icon.iconset/` and `icon.icns` with `iconutil`. |
 | `build/icon.png`, `build/icon.icns`, `build/icon.iconset/` | Rendered icon artifacts, committed so a build needs no rendering step. |
-| `package.json` | Scripts (`start`, `rebuild`, `test-emoji`, `package`, `install_app`) and dependencies: Electron, node-pty, xterm.js and its fit/web-links addons, electron-packager and electron-rebuild. |
+| `package.json` | Scripts (`start`, `rebuild`, `test-emoji`, `test-ui`, `package`, `install_app`) and dependencies: Electron, node-pty, xterm.js and its fit/web-links addons, electron-packager and electron-rebuild. |
 | `dist/` (ignored) | Output of `npm run package`. |
 
 Dependencies, and why: Electron because the point is a native-feeling window
@@ -238,6 +242,15 @@ log:
 ```
 npm run test-emoji -- ~/Documents/agent-coding/some-project
 node src/emoji.js ~/Documents/agent-coding/some-project 🍎 🍋   # extra args = emojis to avoid
+```
+
+Test the UI end to end (about 40 seconds). It runs the real app in an offscreen
+window with its own terminal host and shells under the temp dir, so it shows
+nothing, takes no focus and does not touch the running app or its terminals;
+it prints one PASS/FAIL line per check:
+
+```
+npm run test-ui
 ```
 
 Tail the logs:
@@ -333,6 +346,33 @@ Restart Terminal Host (or accept the prompt on next launch).
   white window. The host now waits for the UI's first `list` request before
   resuming Claude Code, so the question arrives live. A session already stuck
   in dark colours stays that way until Claude Code is restarted in it.
+- The host finds each terminal's Claude Code conversation by running `ps`. `ps`
+  fails or times out now and then, mostly around sleep and wake, and the host
+  took that to mean every conversation had ended (the log showed all terminals
+  "ended" at once and back three seconds later). On 2026-11-14 that landed 15 ms
+  before a host shutdown: the snapshot was saved with no conversations and
+  nothing was resumed. A failed `ps` now changes nothing. A restored terminal
+  also keeps its conversation in the snapshot until Claude Code has had a
+  minute to start, so two restarts in a row still resume it.
+- Socket data must be decoded as a stream (`setEncoding('utf8')`), not chunk by
+  chunk with `buf.toString()`: a multi-byte character split across two chunks
+  becomes two `�`. Box-drawing lines in Claude Code's output hit this on most
+  reloads.
+- `renderItem` runs whenever a terminal's state changes, which for a working
+  Claude Code is every second or two. Anything it rewrites must leave an open
+  rename field alone, and nothing may move the keyboard to the terminal while
+  that field has it: the double-click that opens the field also selects the
+  terminal, and that focus call lands after the field is open.
+- Menu shortcuts fire whatever has the keyboard. ⌘C with nothing selected sends
+  Ctrl+C to the terminal by design, so the Copy, Paste and Select All handlers
+  check for the rename field first; otherwise ⌘C in the field interrupts the
+  program running in the terminal.
+- A file dropped on a part of the window that does not handle the drop makes
+  Electron navigate to that file and replace the UI. The page cancels file
+  drops everywhere outside the terminal pane.
+- Typing `!` to a test shell from a script: zsh expands `$!.json` as history
+  ("event not found") before `setopt nobanghist` on the same line takes effect.
+  Send the `setopt` as its own line first.
 - Programs with focus reporting redraw on blur; after reattaching a terminal
   the app pokes it with a resize so it repaints, and counts that repaint as
   already seen.
@@ -340,8 +380,9 @@ Restart Terminal Host (or accept the prompt on next launch).
   never shows up as a session of the project itself; and with
   `--no-session-persistence` so it leaves no transcript.
 - Haiku sometimes ignores the "must not be any of these" list and returns an
-  emoji already in use; the picker rejects it and the placeholder stays until
-  the next launch asks again.
+  emoji already in use, and gave the same answer on every launch (sleep-bandit
+  got 🌙 for a week). The picker now says which pick was taken and asks once
+  more; if that fails too the placeholder stays until the next launch.
 - `npm run package` passes `--ignore` patterns to electron-packager so `dist/`,
   the iconset and the icon renderer stay out of the bundle; anything new under
-  `src/` is packaged automatically.
+  `src/` is packaged automatically. `test/` is ignored the same way.

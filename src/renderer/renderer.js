@@ -92,6 +92,10 @@
     return `${base} ${n}`;
   }
 
+  // Is `name` what a terminal in project `base` gets automatically: the
+  // project name, or the project name and a number?
+  const isAutoName = (name, base) => !!name && !!base && (name === base || (name.startsWith(base + ' ') && /^\d+$/.test(name.slice(base.length + 1))));
+
   const byId = (id) => terminals.find((t) => t.id === id);
 
   // ---------- Attention (the notification dot) ----------
@@ -314,7 +318,8 @@
 
   function moveTerminal(s, beforeTarget) {
     const from = terminals.indexOf(s);
-    if (from === -1) return;
+    // Dropped right where it already is (just below the item above it).
+    if (from === -1 || beforeTarget === s) return;
     terminals.splice(from, 1);
     const to = beforeTarget ? terminals.indexOf(beforeTarget) : terminals.length;
     terminals.splice(to, 0, s);
@@ -339,7 +344,18 @@
 
   async function createTerminal(cwd) {
     const probe = makeTerm();
-    const info = await api.createPty({ cwd, cols: probe.term.cols, rows: probe.term.rows });
+    let info;
+    try {
+      info = await api.createPty({ cwd, cols: probe.term.cols, rows: probe.term.rows });
+    } catch (err) {
+      // No shell: take the empty pane away again, or it sits on top of the
+      // terminal that was open.
+      console.error('could not start a terminal:', err);
+      probe.term.dispose();
+      probe.el.remove();
+      focusActive();
+      return null;
+    }
     const session = openSession(info, probe);
     activate(session.id);
     return session;
@@ -379,10 +395,14 @@
   function openSession(info, { term, fit, el }, scrollback = '') {
     const { id, cwd: realCwd, shell, project, meta = {} } = info;
     const renamed = !!meta.renamed;
+    // An automatic name ("project 3") stays with its terminal across reloads
+    // rather than being dealt out again by position in the sidebar.
+    const base = project || realCwd.split('/').filter(Boolean).pop() || realCwd;
+    const keepsName = meta.name && (renamed || isAutoName(meta.name, base)) && !terminals.some((t) => t.name === meta.name);
 
     const session = {
       id,
-      name: renamed && meta.name ? uniqueName(meta.name) : uniqueName(project || realCwd.split('/').filter(Boolean).pop() || realCwd),
+      name: keepsName ? meta.name : uniqueName(renamed && meta.name ? meta.name : base),
       renamed, // true once the user picks a name by hand; auto-naming then stops
       project: project || null, // repo / folder name, which also picks the emoji
       cwd: realCwd,
@@ -409,9 +429,23 @@
     // (background colour, device attributes, cursor position) all over again.
     // Those answers must not reach the pty: the program that asked is long
     // past them, and a shell echoes them at its prompt as
-    // "11;rgb:ffff/ffff/ffff1;2c".
-    term.onData((data) => session.replaying || api.writePty(id, data));
-    term.onBinary((data) => session.replaying || api.writePty(id, data));
+    // "11;rgb:ffff/ffff/ffff1;2c". What the user types meanwhile must still
+    // get through. xterm tells the two apart, but only on its internal core
+    // service; if that ever goes away, typing during a replay is dropped too.
+    let typed = false;
+    try {
+      term._core.coreService.onUserInput(() => {
+        typed = true;
+      });
+    } catch (_) {}
+    const toPty = (data) => {
+      const fromUser = typed;
+      typed = false;
+      if (session.replaying && !fromUser) return;
+      api.writePty(id, data);
+    };
+    term.onData(toPty);
+    term.onBinary(toPty);
     term.onResize(({ cols, rows }) => api.resizePty(id, cols, rows));
     // Claude Code rings the bell when it finishes and wants you back.
     term.onBell(() => {
@@ -447,6 +481,7 @@
     list.appendChild(session.li);
     layoutList();
     if (!scrollback) api.setPtyMeta(id, { order: terminals.length - 1 });
+    if (!renamed && session.name !== meta.name) api.setPtyMeta(id, { name: session.name });
 
     if (scrollback) {
       // Replay what the host buffered, then poke the foreground program so a
@@ -575,7 +610,8 @@
   function renderItem(s, li = s.li) {
     if (!li) return;
     s.emojiEl.textContent = emojiFor(s);
-    s.nameEl.textContent = s.name;
+    // Not while the name is being edited: that would throw the field away.
+    if (!s.nameEl.querySelector('input')) s.nameEl.textContent = s.name;
     const proc = s.process || '';
     let sub;
     if (s.exited) sub = 'exited';
@@ -619,6 +655,7 @@
     input.value = draft !== null ? draft : s.name;
     s.nameEl.textContent = '';
     s.nameEl.appendChild(input);
+    s.li.draggable = false; // so dragging inside the field selects text
     input.focus();
     input.select();
     input.addEventListener('input', () => writeRenameDraft(s, input.value));
@@ -634,6 +671,7 @@
       writeRenameDraft(s, null);
       input.remove();
       renderItem(s);
+      layoutList(); // makes the item draggable again
       updateTitle();
       focusActive();
     };
@@ -667,7 +705,9 @@
     updateTitle();
     requestAnimationFrame(() => {
       fitActive();
-      s.term.focus();
+      // Not while a name is being edited: the double-click that opens the
+      // rename field also selects the terminal, and this runs after it.
+      if (!editingInput()) s.term.focus();
       clearIfRead(s); // already at the end: nothing left to read
     });
   }
@@ -684,6 +724,9 @@
     const s = byId(activeId);
     if (s) s.term.focus();
   }
+
+  // The text field that has the keyboard, if any (the rename field).
+  const editingInput = () => (document.activeElement && document.activeElement.tagName === 'INPUT' ? document.activeElement : null);
 
   function updateTitle() {
     const s = byId(activeId);
@@ -725,6 +768,7 @@
     if (idx === -1) return;
     if (kill) api.killPty(s.id);
     clearTimeout(s.settleTimer);
+    writeRenameDraft(s, null);
     terminals.splice(idx, 1);
     s.term.dispose();
     s.el.remove();
@@ -791,7 +835,10 @@
     if (!s) return;
     s.cwd = cwd;
     if (project) s.project = project;
-    if (!s.renamed && project) s.name = uniqueName(project, s);
+    if (!s.renamed && project && !isAutoName(s.name, project)) {
+      s.name = uniqueName(project, s);
+      api.setPtyMeta(id, { name: s.name });
+    }
     renderItem(s);
     if (id === activeId) updateTitle();
   });
@@ -920,9 +967,23 @@
   api.onMenu('font-size', (d) => setFontSize(d));
   api.onMenu('clear-terminal', () => {
     const s = byId(activeId);
-    if (s) s.term.clear();
+    if (!s) return;
+    s.term.clear();
+    // At a shell prompt the host forgets the scrollback too, so it does not
+    // come back on the next reload. Not under a running program: its early
+    // output set up the screen and would be lost to a reload.
+    if (!isProgram(s)) api.clearPty(s.id);
   });
+  // Copy, Paste and Select All belong to the rename field while it has the
+  // keyboard. Sent to the terminal instead, ⌘C would interrupt the program
+  // running there and ⌘V would paste into it.
   api.onMenu('copy', async () => {
+    const input = editingInput();
+    if (input) {
+      const sel = input.value.slice(input.selectionStart, input.selectionEnd);
+      if (sel) await navigator.clipboard.writeText(sel);
+      return;
+    }
     const s = byId(activeId);
     if (!s) return;
     const sel = s.term.getSelection();
@@ -933,11 +994,21 @@
       api.writePty(s.id, '\x03'); // no selection: behave like Ctrl+C
     }
   });
-  api.onMenu('paste', () => {
+  api.onMenu('paste', async () => {
+    const input = editingInput();
+    if (input) {
+      const { text } = await api.readClipboard();
+      if (!text) return;
+      input.setRangeText(text.replace(/\s*[\r\n]+\s*/g, ' '), input.selectionStart, input.selectionEnd, 'end');
+      input.dispatchEvent(new Event('input')); // saves the draft
+      return;
+    }
     const s = byId(activeId);
     if (s) pasteClipboard(s);
   });
   api.onMenu('select-all', () => {
+    const input = editingInput();
+    if (input) return input.select();
     const s = byId(activeId);
     if (s) s.term.selectAll();
   });
@@ -1014,6 +1085,15 @@
       depth = Math.max(0, depth - 1);
       if (depth === 0) main.classList.remove('drop-target');
     });
+    // A file dropped anywhere else (the sidebar, the title bar) would make the
+    // window navigate to that file and replace the whole UI.
+    for (const type of ['dragover', 'drop']) {
+      document.addEventListener(type, (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        if (!main.contains(e.target)) e.dataTransfer.dropEffect = 'none';
+      });
+    }
     main.addEventListener('drop', async (e) => {
       if (!hasFiles(e)) return;
       e.preventDefault();

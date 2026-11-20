@@ -68,7 +68,7 @@ class PtyHost extends EventEmitter {
     this.socket = null;
     this.pending = new Map();
     this.nextReq = 1;
-    this.buffer = '';
+    this.parts = []; // pieces of a line that has not ended yet
     this.info = null;
   }
 
@@ -120,7 +120,10 @@ class PtyHost extends EventEmitter {
       sock.once('connect', () => {
         sock.removeListener('error', onError);
         this.socket = sock;
-        sock.on('data', (buf) => this._onData(buf));
+        // Decode as a stream: a character split across two chunks must not
+        // turn into two replacement characters.
+        sock.setEncoding('utf8');
+        sock.on('data', (chunk) => this._onData(chunk));
         const lost = () => {
           if (this.socket !== sock) return;
           this.socket = null;
@@ -135,12 +138,17 @@ class PtyHost extends EventEmitter {
     });
   }
 
-  _onData(buf) {
-    this.buffer += buf.toString('utf8');
+  // Split the stream into lines. Only the new chunk is searched for a line
+  // end: the terminal list carries every scrollback, tens of megabytes in
+  // thousands of chunks, and rescanning what has piled up on each one is slow.
+  _onData(chunk) {
+    let start = 0;
     let nl;
-    while ((nl = this.buffer.indexOf('\n')) !== -1) {
-      const line = this.buffer.slice(0, nl);
-      this.buffer = this.buffer.slice(nl + 1);
+    while ((nl = chunk.indexOf('\n', start)) !== -1) {
+      this.parts.push(chunk.slice(start, nl));
+      const line = this.parts.join('');
+      this.parts = [];
+      start = nl + 1;
       if (!line) continue;
       let msg;
       try {
@@ -158,6 +166,7 @@ class PtyHost extends EventEmitter {
         this.emit('event', msg);
       }
     }
+    if (start < chunk.length) this.parts.push(chunk.slice(start));
   }
 
   send(msg) {
@@ -206,6 +215,9 @@ async function connectHost() {
     }
   });
   host.on('disconnected', () => {
+    // Quitting with "close all terminals" shuts the host down on purpose;
+    // reconnecting would start a fresh one behind the closing app.
+    if (quitting) return;
     send('host:disconnected');
     // Try to come back (e.g. the host was restarted); the UI reattaches on reload.
     setTimeout(() => connectHost().then(() => send('host:reconnected')).catch(() => {}), 1000);
@@ -246,12 +258,15 @@ ipcMain.handle('pty:list', async () => (host ? host.request({ t: 'list' }) : [])
 
 ipcMain.handle('pty:create', async (_event, opts = {}) => {
   const cwd = resolveCwd(opts.cwd);
-  return host.request({ t: 'create', cwd, cols: opts.cols || 80, rows: opts.rows || 24 });
+  const info = await host.request({ t: 'create', cwd, cols: opts.cols || 80, rows: opts.rows || 24 });
+  if (!info || info.error) throw new Error((info && info.error) || 'the terminal host could not start a shell');
+  return info;
 });
 
 ipcMain.on('pty:write', (_event, id, data) => host && host.send({ t: 'write', id, data }));
 ipcMain.on('pty:resize', (_event, id, cols, rows, force) => host && host.send({ t: 'resize', id, cols, rows, force: !!force }));
 ipcMain.on('pty:kill', (_event, id) => host && host.send({ t: 'kill', id }));
+ipcMain.on('pty:clear', (_event, id) => host && host.send({ t: 'clear', id }));
 ipcMain.on('pty:meta', (_event, id, meta) => host && host.send({ t: 'meta', id, meta }));
 
 // ---------- IPC: dialogs / app ----------
@@ -299,11 +314,15 @@ ipcMain.handle('emoji:suggest', (_event, opts = {}) => suggestEmoji(opts));
 
 const IMAGE_DIR = path.join(os.tmpdir(), 'agent-coding-ui-images');
 
-function imageFileName(ext) {
+// A path in IMAGE_DIR that is not taken yet. Several files dropped at once are
+// saved within the same second, so the timestamp alone is not unique.
+function newImagePath(ext) {
   const d = new Date();
   const pad = (n) => String(n).padStart(2, '0');
   const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}.${pad(d.getSeconds())}`;
-  return `Pasted image ${stamp}.${ext}`;
+  let file = path.join(IMAGE_DIR, `Pasted image ${stamp}.${ext}`);
+  for (let n = 2; fs.existsSync(file); n++) file = path.join(IMAGE_DIR, `Pasted image ${stamp} ${n}.${ext}`);
+  return file;
 }
 
 ipcMain.handle('clipboard:read', () => {
@@ -318,7 +337,7 @@ ipcMain.handle('clipboard:saveImage', () => {
   const img = clipboard.readImage();
   if (img.isEmpty()) return null;
   fs.mkdirSync(IMAGE_DIR, { recursive: true });
-  const file = path.join(IMAGE_DIR, imageFileName('png'));
+  const file = newImagePath('png');
   fs.writeFileSync(file, img.toPNG());
   return file;
 });
@@ -327,7 +346,7 @@ ipcMain.handle('clipboard:saveImage', () => {
 ipcMain.handle('file:saveTemp', (_event, name, bytes) => {
   fs.mkdirSync(IMAGE_DIR, { recursive: true });
   const ext = (path.extname(name || '') || '.png').slice(1).toLowerCase();
-  const file = path.join(IMAGE_DIR, imageFileName(ext));
+  const file = newImagePath(ext);
   fs.writeFileSync(file, Buffer.from(bytes));
   return file;
 });
@@ -335,6 +354,7 @@ ipcMain.handle('file:saveTemp', (_event, name, bytes) => {
 // ---------- Menu ----------
 
 let quitWithTerminals = false;
+let quitting = false;
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
@@ -384,6 +404,7 @@ function buildMenu() {
         { role: 'undo' },
         { role: 'redo' },
         { type: 'separator' },
+        { role: 'cut' }, // for the rename field; a terminal has nothing to cut
         { label: 'Copy', accelerator: 'CmdOrCtrl+C', click: () => send('menu:copy') },
         { label: 'Paste', accelerator: 'CmdOrCtrl+V', click: () => send('menu:paste') },
         { label: 'Select All', accelerator: 'CmdOrCtrl+A', click: () => send('menu:select-all') },
@@ -482,5 +503,6 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', () => app.quit());
 
 app.on('before-quit', () => {
+  quitting = true;
   if (quitWithTerminals && host) host.send({ t: 'shutdown', keepState: false });
 });

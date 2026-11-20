@@ -6,7 +6,7 @@
 // Node mode, so the node-pty build made for Electron loads fine. It listens on
 // a unix socket and speaks newline-delimited JSON.
 //
-//   client -> host: hello | create | write | resize | kill | meta | list | shutdown
+//   client -> host: hello | create | write | resize | kill | clear | meta | list | shutdown
 //   host -> client: reply (to a reqId) | data | exit | process | cwd
 //
 // Output from each terminal is kept in a ring buffer so a reconnecting UI can
@@ -158,8 +158,9 @@ function readClaudeSessions() {
   let names;
   try {
     names = fs.readdirSync(CLAUDE_SESSIONS_DIR);
-  } catch (_) {
-    return byPid;
+  } catch (err) {
+    // No such folder means no sessions; any other failure means we don't know.
+    return err.code === 'ENOENT' ? byPid : null;
   }
   for (const name of names) {
     const m = name.match(/^(\d+)\.json$/);
@@ -192,7 +193,12 @@ async function scanClaudeSessions() {
   claudeScanBusy = true;
   try {
     const claudes = readClaudeSessions();
-    const procs = claudes.size ? await readProcessTable() : null;
+    const procs = claudes && claudes.size ? await readProcessTable() : null;
+    // `ps` fails or times out now and then (around sleep and wake, mostly).
+    // That says nothing about which conversations are still running, so leave
+    // everything as it was: treating it as "all ended" once wiped every
+    // session from the snapshot moments before a restart, and none came back.
+    if (!claudes || (claudes.size && !procs)) return;
     for (const s of sessions.values()) {
       // The claude nearest to the shell is the one the user is talking to;
       // anything deeper is a subprocess it spawned.
@@ -208,6 +214,10 @@ async function scanClaudeSessions() {
           }
         }
       }
+      // A restored terminal keeps the conversation it is about to resume until
+      // Claude Code has had time to start, so a second restart in between
+      // still resumes it.
+      if (!found && Date.now() < s.resumeUntil) continue;
       const before = s.claude ? s.claude.sessionId : null;
       const after = found ? found.sessionId : null;
       if (before !== after) {
@@ -371,6 +381,7 @@ function resumeClaudeIn(s, sessionId) {
     // so wait until the UI has fetched the scrollback before starting it.
     whenUiAttached(() => {
       if (!sessions.has(s.id)) return;
+      s.resumeUntil = Date.now() + 60000;
       try {
         s.pty.write(`${command}\r`);
       } catch (_) {}
@@ -486,7 +497,10 @@ function createSession({ cwd, cols, rows, id: wantedId, meta, createdAt, seedScr
     scrollbackDirty: false,
     cwdBusy: false,
     createdAt: createdAt || Date.now(),
-    claude: null, // { sessionId, cwd } of the Claude Code conversation running here
+    // { sessionId, cwd } of the Claude Code conversation running here (for a
+    // restored terminal: the one about to be resumed, see resumeUntil).
+    claude: resumeClaude ? { sessionId: resumeClaude, cwd } : null,
+    resumeUntil: resumeClaude ? Infinity : 0,
     onShellOutput: null,
   };
   if (seedScrollback) appendScrollback(s, seedScrollback);
@@ -626,7 +640,14 @@ function handleMessage(client, msg) {
       // After the reply is queued, so what the waiters cause is sent after it.
       return noteUiAttached();
     case 'create': {
-      const created = createSession(msg);
+      let created;
+      try {
+        created = createSession(msg);
+      } catch (err) {
+        // Always answer, or the UI waits for this terminal for ever.
+        log('failed to create terminal:', err.message);
+        return reply({ error: err.message });
+      }
       return reply(sessionInfo(created));
     }
     case 'write':
@@ -638,6 +659,17 @@ function handleMessage(client, msg) {
     case 'kill':
       if (s) killSession(s);
       maybeExitWhenIdle();
+      return;
+    case 'clear':
+      // ⌘K at a shell prompt: forget the scrollback here too, or it all comes
+      // back on the next reload. Like xterm, keep the line the cursor is on.
+      if (s) {
+        const all = s.chunks.join('');
+        const tail = all.slice(all.lastIndexOf('\n') + 1);
+        s.chunks = tail ? [tail] : [];
+        s.scrollbackLength = tail.length;
+        s.scrollbackDirty = true;
+      }
       return;
     case 'meta':
       if (s) {
@@ -666,9 +698,12 @@ const server = net.createServer((client) => {
   clients.add(client);
   clearTimeout(idleTimer);
   log(`client connected (${clients.size})`);
+  // Decode as a stream: a character split across two chunks must not turn
+  // into two replacement characters.
+  client.setEncoding('utf8');
   let pending = '';
-  client.on('data', (buf) => {
-    pending += buf.toString('utf8');
+  client.on('data', (chunk) => {
+    pending += chunk;
     let nl;
     while ((nl = pending.indexOf('\n')) !== -1) {
       const line = pending.slice(0, nl);

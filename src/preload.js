@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('api', {
   writePty: (id, data) => ipcRenderer.send('pty:write', id, data),
   resizePty: (id, cols, rows, force) => ipcRenderer.send('pty:resize', id, cols, rows, force),
   killPty: (id) => ipcRenderer.send('pty:kill', id),
+  clearPty: (id) => ipcRenderer.send('pty:clear', id),
   setPtyMeta: (id, meta) => ipcRenderer.send('pty:meta', id, meta),
   onHostDisconnected: (handler) => on('host:disconnected', handler),
   onHostReconnected: (handler) => on('host:reconnected', handler),
