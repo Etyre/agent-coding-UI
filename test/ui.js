@@ -24,7 +24,10 @@ const emojiPath = require.resolve(P + '/src/emoji.js');
 require.cache[emojiPath] = { id: emojiPath, filename: emojiPath, loaded: true, exports: { suggestEmoji: async () => null } };
 class TestBW extends BrowserWindow {
   constructor(o) { super({ ...o, show: false, webPreferences: { ...o.webPreferences, offscreen: true } }); TestBW.last = this; }
+  // Hidden, so never really focused; the test says when it should count as focused.
+  isFocused() { return TestBW.focused; }
 }
+TestBW.focused = true;
 const origLoad = Module._load;
 Module._load = function (req, parent, ...r) {
   const m = origLoad.call(this, req, parent, ...r);
@@ -146,6 +149,16 @@ app.whenReady().then(async () => {
       return { I_clearedTextStillInHost: sb(1).includes('CLEARME_2'), J_len: sb(3).length, J_badChars: (sb(3).match(/\\uFFFD/g) || []).length }`));
     out.J_screenBadChars = await js(`const rows = [...document.querySelectorAll('.term-container')].map((e) => e.textContent); return rows.join('').split('\\uFFFD').length - 1`);
 
+    // Paste reaches the terminal only while the terminal window has the keyboard
+    // (not with a dialog, the folder picker or DevTools in front).
+    const pastedInTerminals = () => js(`return (await api.listPtys()).filter((x) => x.scrollback.includes('ZZZ')).length`);
+    TestBW.focused = false;
+    menu('Paste'); await sleep(1000);
+    out.pasteWhileUnfocused = await pastedInTerminals();
+    TestBW.focused = true;
+    menu('Paste'); await sleep(1000);
+    out.pasteWhileFocused = await pastedInTerminals();
+
     // F: a terminal that fails to start must not leave a blank pane over the others.
     ipcMain.removeHandler('pty:create');
     ipcMain.handle('pty:create', () => { throw new Error('boom'); });
@@ -170,6 +183,8 @@ app.whenReady().then(async () => {
   check('each name stays with its terminal after a reorder and reload', same(out.G_afterReload, moved), out.G_afterReload);
   check('Clear Terminal at a shell prompt also clears the host scrollback', out.I_clearedTextStillInHost === false, out.I_clearedTextStillInHost);
   check('multi-byte output arrives intact', out.J_len > 300000 && out.J_badChars === 0 && out.J_screenBadChars === 0, [out.J_len, out.J_badChars, out.J_screenBadChars]);
+  check('Paste stays out of the terminal while another window of the app has the keyboard', out.pasteWhileUnfocused === 0, out.pasteWhileUnfocused);
+  check('Paste goes to the terminal while its window has the keyboard', out.pasteWhileFocused === 1, out.pasteWhileFocused);
   check('a terminal that fails to start leaves no empty pane behind', out.F_afterFailedCreate && out.F_afterFailedCreate.panes === 4 && out.F_afterFailedCreate.visible === 1, out.F_afterFailedCreate);
   console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
   finish();

@@ -10,7 +10,7 @@
 // Log (this process and the emoji picker): ~/Library/Logs/agent-coding-ui.log.
 // Installed copy: /Applications/Agent Coding.app (npm run install_app).
 
-const { app, BrowserWindow, ipcMain, Menu, dialog, shell, nativeTheme, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, dialog, shell, nativeTheme, clipboard, webContents } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -354,6 +354,20 @@ ipcMain.handle('file:saveTemp', (_event, name, bytes) => {
 // ---------- Menu ----------
 
 let quitWithTerminals = false;
+
+// Copy, Paste and Select All are menu items of our own, because in the
+// terminal they mean something a text field's do not. A menu shortcut fires
+// whatever has the keyboard, though, so they go to the terminal page only
+// while its window does. With a dialog, the folder picker or DevTools in
+// front, they do what they do in any app; otherwise ⌘V typed into the folder
+// picker would paste into the terminal behind it.
+function editCommand(name, method, selector) {
+  const focused = webContents.getFocusedWebContents();
+  const ours = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  if (ours && mainWindow.isFocused() && (!focused || focused === ours)) return send(`menu:${name}`);
+  if (focused && focused !== ours) return focused[method]();
+  Menu.sendActionToFirstResponder(selector);
+}
 let quitting = false;
 
 function buildMenu() {
@@ -405,9 +419,9 @@ function buildMenu() {
         { role: 'redo' },
         { type: 'separator' },
         { role: 'cut' }, // for the rename field; a terminal has nothing to cut
-        { label: 'Copy', accelerator: 'CmdOrCtrl+C', click: () => send('menu:copy') },
-        { label: 'Paste', accelerator: 'CmdOrCtrl+V', click: () => send('menu:paste') },
-        { label: 'Select All', accelerator: 'CmdOrCtrl+A', click: () => send('menu:select-all') },
+        { label: 'Copy', accelerator: 'CmdOrCtrl+C', click: () => editCommand('copy', 'copy', 'copy:') },
+        { label: 'Paste', accelerator: 'CmdOrCtrl+V', click: () => editCommand('paste', 'paste', 'paste:') },
+        { label: 'Select All', accelerator: 'CmdOrCtrl+A', click: () => editCommand('select-all', 'selectAll', 'selectAll:') },
         { type: 'separator' },
         { label: 'Clear Terminal', accelerator: 'CmdOrCtrl+K', click: () => send('menu:clear-terminal') },
       ],

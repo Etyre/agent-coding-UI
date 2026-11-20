@@ -366,7 +366,10 @@ Restart Terminal Host (or accept the prompt on next launch).
 - Menu shortcuts fire whatever has the keyboard. ⌘C with nothing selected sends
   Ctrl+C to the terminal by design, so the Copy, Paste and Select All handlers
   check for the rename field first; otherwise ⌘C in the field interrupts the
-  program running in the terminal.
+  program running in the terminal. For the same reason the main process sends
+  them to the terminal page only while its window has the keyboard: with the
+  folder picker, a dialog or DevTools in front, ⌘V used to paste into the
+  terminal behind it.
 - A file dropped on a part of the window that does not handle the drop makes
   Electron navigate to that file and replace the UI. The page cancels file
   drops everywhere outside the terminal pane.
