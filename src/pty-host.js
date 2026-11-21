@@ -231,6 +231,64 @@ async function scanClaudeSessions() {
   }
 }
 
+// The folder Claude Code is working in. Its shell tool can `cd` into another
+// project, which moves neither the claude process nor the shell that started
+// it, but every transcript entry records the folder it was written from. So
+// the last entry of the transcript says where the conversation is now.
+const TRANSCRIPT_TAIL = 256 * 1024;
+
+function transcriptPath(cwd, sessionId) {
+  const dir = path.join(os.homedir(), '.claude', 'projects', String(cwd || '').replace(/[^A-Za-z0-9]/g, '-'));
+  return path.join(dir, `${sessionId}.jsonl`);
+}
+
+function lastTranscriptCwd(file, size) {
+  const length = Math.min(size, TRANSCRIPT_TAIL);
+  const buf = Buffer.alloc(length);
+  const fd = fs.openSync(file, 'r');
+  try {
+    fs.readSync(fd, buf, 0, length, size - length);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const lines = buf.toString('utf8').split('\n');
+  if (length < size) lines.shift(); // the first line is cut off
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"cwd"')) continue;
+    try {
+      const entry = JSON.parse(lines[i]);
+      if (typeof entry.cwd === 'string' && entry.cwd) return entry.cwd;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function scanClaudeCwds() {
+  for (const s of sessions.values()) {
+    let cwd = null;
+    if (s.claude) {
+      try {
+        const file = transcriptPath(s.claude.cwd, s.claude.sessionId);
+        const stat = fs.statSync(file);
+        const seen = s.transcriptSeen;
+        if (seen && seen.file === file && seen.mtimeMs === stat.mtimeMs && seen.size === stat.size) {
+          cwd = s.claudeCwd; // unchanged since the last look
+        } else {
+          // No entry with a folder in the tail (one huge entry): keep what we had.
+          cwd = lastTranscriptCwd(file, stat.size) || s.claudeCwd;
+          s.transcriptSeen = { file, mtimeMs: stat.mtimeMs, size: stat.size };
+        }
+      } catch (_) {
+        // No transcript yet (a conversation without a message).
+      }
+    } else {
+      s.transcriptSeen = null;
+    }
+    s.claudeCwd = cwd && isDirectory(cwd) ? cwd : null;
+    announceCwd(s);
+  }
+}
+
 // ---------- persistence ----------
 
 let stateSaveTimer = null;
@@ -357,8 +415,7 @@ function restoreState() {
 // non-alphanumeric character replaced by "-">/<sessionId>.jsonl. A session that
 // never got a message has no transcript and cannot be resumed.
 function claudeTranscriptExists(cwd, sessionId) {
-  const dir = path.join(os.homedir(), '.claude', 'projects', String(cwd || '').replace(/[^A-Za-z0-9]/g, '-'));
-  return fs.existsSync(path.join(dir, `${sessionId}.jsonl`));
+  return fs.existsSync(transcriptPath(cwd, sessionId));
 }
 
 // Type `claude --resume <id>` (or plain `claude` when there is nothing to
@@ -442,11 +499,23 @@ function appendScrollback(s, data) {
   }
 }
 
+// The folder a terminal is shown as being in: where Claude Code is working
+// when it runs there, otherwise where the shell is.
+const shownCwd = (s) => s.claudeCwd || s.cwd;
+
+// Tell the UI when that folder changes, so it can rename the terminal.
+function announceCwd(s) {
+  const cwd = shownCwd(s);
+  if (cwd === s.announcedCwd) return;
+  s.announcedCwd = cwd;
+  broadcast({ t: 'cwd', id: s.id, cwd, project: projectNameFor(cwd) });
+}
+
 function sessionInfo(s) {
   return {
     id: s.id,
-    cwd: s.cwd,
-    project: projectNameFor(s.cwd),
+    cwd: shownCwd(s),
+    project: projectNameFor(shownCwd(s)),
     process: s.process,
     shell: s.shell,
     cols: s.pty.cols,
@@ -501,6 +570,9 @@ function createSession({ cwd, cols, rows, id: wantedId, meta, createdAt, seedScr
     // restored terminal: the one about to be resumed, see resumeUntil).
     claude: resumeClaude ? { sessionId: resumeClaude, cwd } : null,
     resumeUntil: resumeClaude ? Infinity : 0,
+    claudeCwd: null, // the folder that conversation is working in (scanClaudeCwds)
+    transcriptSeen: null,
+    announcedCwd: cwd,
     onShellOutput: null,
   };
   if (seedScrollback) appendScrollback(s, seedScrollback);
@@ -540,7 +612,7 @@ function createSession({ cwd, cols, rows, id: wantedId, meta, createdAt, seedScr
       const current = await readProcessCwd(proc.pid);
       if (current && current !== s.cwd && sessions.has(id)) {
         s.cwd = current;
-        broadcast({ t: 'cwd', id, cwd: current, project: projectNameFor(current) });
+        announceCwd(s);
         scheduleStateSave();
       }
     } finally {
@@ -692,7 +764,7 @@ try {
 // fresh for the next one.
 const restoredCount = restoreState();
 const scrollbackTimer = setInterval(saveAllScrollback, SCROLLBACK_SAVE_INTERVAL);
-const claudeTimer = setInterval(scanClaudeSessions, 3000);
+const claudeTimer = setInterval(() => scanClaudeSessions().then(scanClaudeCwds), 3000);
 
 const server = net.createServer((client) => {
   clients.add(client);

@@ -56,8 +56,10 @@ Each entry is named after the project the shell is in: the git repo that
 contains the current directory, or the folder itself if it isn't inside a
 repo. A second terminal in the same project gets a number ("agent-coding 2"),
 and that name stays with the terminal across reloads and reordering. The name
-follows along as you `cd` to another project, until you rename the terminal by
-hand (⌘R), which pins it. Below the name is the program currently running,
+follows along as you `cd` to another project, and also when Claude Code does:
+a session started in `agent-coding` that moves into one of the projects is
+renamed after that project within a few seconds, and back when it returns.
+Renaming the terminal by hand (⌘R) pins the name. Below the name is the program currently running,
 so a terminal running `claude` is labelled as such.
 
 Every project also gets an emoji in front of its name, in the sidebar and
@@ -376,6 +378,14 @@ Restart Terminal Host (or accept the prompt on next launch).
 - Typing `!` to a test shell from a script: zsh expands `$!.json` as history
   ("event not found") before `setopt nobanghist` on the same line takes effect.
   Send the `setopt` as its own line first.
+- Claude Code's `cd` moves nothing the host can see from outside: not the
+  `claude` process's working directory, not the shell that started it, not the
+  `cwd` in `~/.claude/sessions/<pid>.json` (all three stay at the folder it
+  was started in; checked 2026-11-21). The only record is the `cwd` field on
+  each entry of the conversation's transcript, so the host reads the last
+  256 KB of the transcript when it changes and takes the newest entry's
+  folder. After a resume the name shows the folder of the last entry until
+  the conversation writes a new one.
 - Programs with focus reporting redraw on blur; after reattaching a terminal
   the app pokes it with a resize so it repaints, and counts that repaint as
   already seen.
