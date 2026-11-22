@@ -18,6 +18,7 @@ const net = require('net');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
+const { fileURLToPath } = require('url');
 const { suggestEmoji } = require('./emoji');
 
 const DEFAULT_CWD = path.join(os.homedir(), 'Documents', 'agent-coding');
@@ -486,11 +487,32 @@ function newImagePath(ext) {
   return file;
 }
 
+// Files on the clipboard: what Finder's Copy puts there, and what screenshot
+// tools that "copy the file" do. That is a reference to a file on disk, not
+// its contents, so there is no text and no image format to read.
+function clipboardFiles() {
+  const files = [];
+  try {
+    // Every copied file, as a property list of paths.
+    const plist = clipboard.read('NSFilenamesPboardType');
+    for (const m of plist.matchAll(/<string>([^<]*)<\/string>/g)) {
+      files.push(m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&'));
+    }
+    if (!files.length) {
+      const url = clipboard.read('public.file-url');
+      if (url.startsWith('file://')) files.push(fileURLToPath(url));
+    }
+  } catch (_) {} // nothing usable there: fall back to text or image
+  // Only files that are really there: not a file since moved, nor Finder's
+  // "/.file/id=…" form of reference, which is no use as a path.
+  return files.filter((f) => path.isAbsolute(f) && fs.existsSync(f));
+}
+
 ipcMain.handle('clipboard:read', () => {
   const text = clipboard.readText();
   const formats = clipboard.availableFormats();
   const hasImage = formats.some((f) => f.startsWith('image/')) && !clipboard.readImage().isEmpty();
-  return { text, hasImage };
+  return { text, hasImage, files: clipboardFiles() };
 });
 
 // Save the clipboard image as a PNG in a temp folder and return its path.

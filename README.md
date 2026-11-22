@@ -156,6 +156,10 @@ settings: a change in one window reaches the others when they next load.
   terminal. When Claude Code is running it receives the image directly as an
   attachment; in a plain shell the image is saved to a temp PNG and its path
   is pasted instead.
+- **Paste a copied file**: when the clipboard holds a file rather than a
+  picture (a screenshot tool that saves the shot and copies the file, or Copy
+  in Finder), ⌘V inserts the path, exactly as a drop would. Several copied
+  files give several paths.
 - **Drag and drop**: drop image files (or any files) onto the terminal pane to
   insert their paths. Images dragged from a browser are saved to a temp file
   first.
@@ -176,7 +180,7 @@ settings: a change in one window reaches the others when they next load.
 | Next / previous terminal | ⌘⇧] / ⌘⇧[ |
 | Jump to terminal 1–8, last | ⌘1 … ⌘8, ⌘9 |
 | Copy selection (or send ^C if nothing selected) | ⌘C |
-| Paste (text, or a screenshot from the clipboard) | ⌘V |
+| Paste (text, a screenshot or copied files from the clipboard) | ⌘V |
 | Newline in the Claude Code input box without submitting | ⇧↩ |
 | Clear terminal (at a shell prompt the cleared output is gone for good; under a running program it returns on reload) | ⌘K |
 | Font size | ⌘= / ⌘- / ⌘0 |
@@ -311,6 +315,16 @@ Restart Terminal Host (or accept the prompt on next launch).
   com.electron.agent-coding`, relaunch, and grant again.
 
 ## Gotchas learned
+
+- A copied file is not a copied picture. A screenshot tool that copies the
+  file leaves only a reference on the clipboard: Electron reports the single
+  format `text/uri-list`, `readText()` is empty and no `image/…` format is
+  listed, so ⌘V did nothing at all (2026-11-22). The paths are read from the
+  pasteboard types `NSFilenamesPboardType` (a property list, every file) and
+  `public.file-url` (one file).
+- A scratch Electron script that throws at load puts up the "JavaScript error
+  occurred in the main process" box on screen and hangs until it is clicked.
+  In throwaway scripts, replace `dialog.showErrorBox` first.
 
 - Windows (2026-11-22). The first version showed every terminal in every
   window; Eli wanted separate sets, and that also turned out far simpler. The

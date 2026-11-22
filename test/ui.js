@@ -161,6 +161,13 @@ app.whenReady().then(async () => {
     menu('Paste'); await sleep(1000);
     out.pasteWhileFocused = await pastedInTerminals();
 
+    // A copied file is pasted as its path, escaped like a dropped file, and wins over the text.
+    ipcMain.removeHandler('clipboard:read');
+    ipcMain.handle('clipboard:read', () => ({ text: 'NAMEONLY', hasImage: false, files: ['/tmp/shot 😀.png'] }));
+    menu('Paste'); await sleep(1000);
+    out.pasteFile = await js(`const l = await api.listPtys(); return { path: l.filter((x) => x.scrollback.includes('/tmp/shot\\\\ \\\\😀.png')).length, text: l.filter((x) => x.scrollback.includes('NAMEONLY')).length }`);
+    await js(`api.writePty(1, '\\x15')`);
+
     // W: windows. A new one is empty and has its own terminals.
     const loaded = async (w) => { for (let i = 0; i < 50; i++) { await sleep(200); try { if (await jsIn(w)(`return !!window.api && document.readyState === 'complete'`)) return; } catch (_) {} } };
     const ptys = () => js(`return (await api.listPtys()).length`);
@@ -228,6 +235,7 @@ app.whenReady().then(async () => {
   check('multi-byte output arrives intact', out.J_len > 300000 && out.J_badChars === 0 && out.J_screenBadChars === 0, [out.J_len, out.J_badChars, out.J_screenBadChars]);
   check('Paste stays out of the terminal while another window of the app has the keyboard', out.pasteWhileUnfocused === 0, out.pasteWhileUnfocused);
   check('Paste goes to the terminal while its window has the keyboard', out.pasteWhileFocused === 1, out.pasteWhileFocused);
+  check('a copied file is pasted as its path', same(out.pasteFile, { path: 1, text: 0 }), out.pasteFile);
   const W = (k, want) => check(k[1], same(out[k[0]], want), out[k[0]]);
   W(['W_new', 'a new window is empty and takes no terminal from the first'], { second: [], first: moved, empty: true });
   W(['W_created', 'a terminal started in a window belongs to that window only'], { second: ['5:agent-coding'], first: moved });

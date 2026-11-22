@@ -1046,7 +1046,8 @@
 
   // Escape a path the way Terminal.app / iTerm do when you drop a file, which
   // is the form Claude Code expects when it looks for image paths in a prompt.
-  const shellEscape = (p) => p.replace(/[^A-Za-z0-9_\-./~]/g, (c) => '\\' + c);
+  // (The `u` flag keeps an emoji in a name whole; without it each half gets its own backslash.)
+  const shellEscape = (p) => p.replace(/[^A-Za-z0-9_\-./~]/gu, (c) => '\\' + c);
 
   function pastePaths(s, paths) {
     if (!paths.length) return;
@@ -1059,7 +1060,11 @@
   const readsClipboardOnCtrlV = (s) => /claude|node/i.test(s.process || '');
 
   async function pasteClipboard(s) {
-    const { text, hasImage } = await api.readClipboard();
+    const { text, hasImage, files } = await api.readClipboard();
+    // Copied files (a screenshot tool that copies the file, or Copy in
+    // Finder) go in as paths, exactly as if they had been dropped here.
+    // Before the text: Finder also puts the file's name there.
+    if (files && files.length) return pastePaths(s, files);
     if (text) {
       s.term.paste(text);
       return;
