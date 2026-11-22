@@ -709,9 +709,80 @@
 
   // ---------- Activation / layout ----------
 
+  // ---------- Back and forward ----------
+  //
+  // The trail of terminals this window has had in front, like a browser's
+  // history: Back returns to the one before, Forward undoes that, and going
+  // somewhere new from the middle drops what was ahead. Kept in
+  // sessionStorage, so it survives a reload of the window.
+  let trail = [];
+  let trailPos = -1;
+
+  function saveTrail() {
+    try {
+      sessionStorage.setItem('trail', JSON.stringify({ trail, trailPos }));
+    } catch (_) {}
+  }
+
+  function loadTrail() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem('trail') || 'null');
+      if (saved && Array.isArray(saved.trail) && saved.trail[saved.trailPos] !== undefined) ({ trail, trailPos } = saved);
+    } catch (_) {}
+  }
+
+  function noteVisit(id) {
+    if (trail[trailPos] === id) return; // arrived by Back or Forward, or already here
+    trail = trail.slice(Math.max(0, trailPos - 98), trailPos + 1);
+    trail.push(id);
+    trailPos = trail.length - 1;
+    saveTrail();
+  }
+
+  // A terminal that is gone leaves the trail, and what it stood between
+  // closes up: A, B, A without B is one stop, not two.
+  function forgetVisits(gone) {
+    const kept = [];
+    let pos = -1;
+    trail.forEach((id, i) => {
+      if (!gone(id)) {
+        if (kept[kept.length - 1] !== id) kept.push(id);
+      }
+      if (i === trailPos) pos = kept.length - 1;
+    });
+    trail = kept;
+    // The stop in front was the oldest and is gone: stand on the next one, so
+    // what lies ahead is still there to go forward to.
+    trailPos = kept.length ? Math.max(0, pos) : -1;
+    saveTrail();
+    updateNavButtons(); // also when the terminal that went was not in front
+  }
+
+  function navigate(dir) {
+    const to = trail[trailPos + dir];
+    if (to === undefined || !byId(to)) return;
+    trailPos += dir;
+    saveTrail();
+    activate(to);
+  }
+
+  const navBack = $('#nav-back');
+  const navForward = $('#nav-forward');
+  function updateNavButtons() {
+    navBack.disabled = trailPos <= 0;
+    navForward.disabled = trailPos >= trail.length - 1;
+  }
+  for (const [btn, dir] of [[navBack, -1], [navForward, 1]]) {
+    btn.addEventListener('click', () => {
+      navigate(dir);
+      focusActive();
+    });
+  }
+
   function activate(id) {
     const s = byId(id);
     if (!s) return;
+    noteVisit(id);
     const previous = byId(activeId);
     if (previous && previous !== s) {
       // Programs with focus reporting on (Claude Code does this) repaint a few
@@ -755,6 +826,7 @@
   function updateTitle() {
     const s = byId(activeId);
     emptyState.classList.toggle('visible', terminals.length === 0);
+    updateNavButtons();
     if (!s) {
       titleName.textContent = '';
       titleCwd.textContent = '';
@@ -794,6 +866,7 @@
     clearTimeout(s.settleTimer);
     writeRenameDraft(s, null);
     terminals.splice(idx, 1);
+    forgetVisits((id) => id === s.id);
     s.term.dispose();
     s.el.remove();
     s.li.remove();
@@ -985,6 +1058,8 @@
     if (s) api.revealPath(s.cwd);
   });
   api.onMenu('toggle-sidebar', () => setSidebarCollapsed(!sidebar.classList.contains('collapsed')));
+  api.onMenu('back', () => navigate(-1));
+  api.onMenu('forward', () => navigate(1));
   api.onMenu('next-terminal', () => step(1));
   api.onMenu('prev-terminal', () => step(-1));
   api.onMenu('select-index', (n) => {
@@ -1161,7 +1236,9 @@
 
   (async () => {
     defaultCwd = await api.defaultCwd();
+    loadTrail();
     const attached = await attachExisting();
+    forgetVisits((id) => !byId(id)); // closed while this window was not looking
     // A window opened with New Window stays empty until asked for a terminal.
     const startsEmpty = new URLSearchParams(location.search).has('empty');
     if (!attached && !startsEmpty) await createTerminal(defaultCwd);

@@ -619,6 +619,9 @@ function buildMenu() {
         { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+Shift+L', click: () => send('menu:toggle-sidebar') },
         { label: 'Sort Sidebar: Attention First / Manual', accelerator: 'CmdOrCtrl+Shift+A', click: () => send('menu:toggle-sort') },
         { type: 'separator' },
+        { label: 'Back', accelerator: 'CmdOrCtrl+[', click: () => send('menu:back') },
+        { label: 'Forward', accelerator: 'CmdOrCtrl+]', click: () => send('menu:forward') },
+        { type: 'separator' },
         { label: 'Next Terminal', accelerator: 'CmdOrCtrl+Shift+]', click: () => send('menu:next-terminal') },
         { label: 'Previous Terminal', accelerator: 'CmdOrCtrl+Shift+[', click: () => send('menu:prev-terminal') },
         ...[1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({

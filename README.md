@@ -128,6 +128,14 @@ is cleared when you press Enter or click away (both commit) or press Escape
 (discard). While the field has the keyboard, ⌘X, ⌘C, ⌘V and ⌘A act on it and
 not on the terminal.
 
+**Back and forward.** The two arrows in the title bar (⌘[ and ⌘]) retrace
+the terminals this window has had in front, like a browser's history: Back
+returns to the one you were in before, Forward undoes that, and choosing a
+terminal from the middle of the trail drops what was ahead. A closed or moved
+terminal leaves the trail. The trail is per window and lives in
+`sessionStorage`, so it survives a ⌘⇧R reload but not a relaunch. Added
+2026-11-22.
+
 ### Windows
 
 File → New Window (⌥⌘N) opens another window, added 2026-11-22. Each window
@@ -176,6 +184,7 @@ settings: a change in one window reaches the others when they next load.
 | Close window | ⌘⇧W |
 | Rename terminal | ⌘R, or double-click its name |
 | Toggle sidebar | ⌘⇧L, or the icon in the title bar |
+| Back / forward through the terminals you were in | ⌘[ / ⌘], or the arrows in the title bar |
 | Toggle sidebar order (manual / attention first) | ⌘⇧A, or the label in the sidebar header |
 | Next / previous terminal | ⌘⇧] / ⌘⇧[ |
 | Jump to terminal 1–8, last | ⌘1 … ⌘8, ⌘9 |

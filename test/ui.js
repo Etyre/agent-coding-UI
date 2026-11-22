@@ -161,6 +161,18 @@ app.whenReady().then(async () => {
     menu('Paste'); await sleep(1000);
     out.pasteWhileFocused = await pastedInTerminals();
 
+    // Back and Forward follow the trail of terminals that were in front.
+    const front = () => js(`return document.querySelector('#terminal-list li.active').dataset.id + (document.querySelector('#nav-back').disabled ? '' : '<') + (document.querySelector('#nav-forward').disabled ? '' : '>')`);
+    await js(`${PRE} for (const id of [1, 2, 3]) { li(id).click(); await sleep(150); }`);
+    out.nav = [await front()];
+    menu('Back'); await sleep(200); out.nav.push(await front());
+    await js(`document.querySelector('#nav-back').click()`); await sleep(200); out.nav.push(await front());
+    await js(`document.querySelector('#nav-forward').click()`); await sleep(200); out.nav.push(await front());
+    await wc.reload(); await sleep(500); await waitBoot(); await sleep(2500); out.nav.push(await front());
+    await js(`${PRE} li(4).click()`); await sleep(200); out.nav.push(await front());
+    menu('Back'); await sleep(200); out.nav.push(await front());
+    await js(`${PRE} li(1).click()`); await sleep(300);
+
     // A copied file is pasted as its path, escaped like a dropped file, and wins over the text.
     ipcMain.removeHandler('clipboard:read');
     ipcMain.handle('clipboard:read', () => ({ text: 'NAMEONLY', hasImage: false, files: ['/tmp/shot 😀.png'] }));
@@ -206,7 +218,9 @@ app.whenReady().then(async () => {
     win2.close(); await sleep(1000);
     out.W_emptyClosed = win2.isDestroyed();
     dialog.showMessageBox = realBox;
-    await js(`${PRE} li(6).querySelector('.close').click(); await sleep(300); li(5).querySelector('.close').click();`); await sleep(1500);
+    // Closing a terminal that is not in front takes it off the Back trail at once.
+    await js(`${PRE} li(6).click(); await sleep(150); li(5).click(); await sleep(150); li(6).click(); await sleep(150); li(5).querySelector('.close').click(); await sleep(400); window.__nav = document.querySelector('#nav-back').disabled + '/' + JSON.parse(sessionStorage.getItem('trail')).trail.slice(-2).join(); li(6).querySelector('.close').click();`); await sleep(1500);
+    out.navAfterClose = await js(`return window.__nav`);
     out.W_end = await state();
 
     // F: a terminal that fails to start must not leave a blank pane over the others.
@@ -235,6 +249,7 @@ app.whenReady().then(async () => {
   check('multi-byte output arrives intact', out.J_len > 300000 && out.J_badChars === 0 && out.J_screenBadChars === 0, [out.J_len, out.J_badChars, out.J_screenBadChars]);
   check('Paste stays out of the terminal while another window of the app has the keyboard', out.pasteWhileUnfocused === 0, out.pasteWhileUnfocused);
   check('Paste goes to the terminal while its window has the keyboard', out.pasteWhileFocused === 1, out.pasteWhileFocused);
+  check('Back and Forward retrace the terminals that were in front, across a reload', out.nav && /^3<,2<>,1<?>,2<>,2<>,4<,2<>$/.test(out.nav.join(',')), out.nav);
   check('a copied file is pasted as its path', same(out.pasteFile, { path: 1, text: 0 }), out.pasteFile);
   const W = (k, want) => check(k[1], same(out[k[0]], want), out[k[0]]);
   W(['W_new', 'a new window is empty and takes no terminal from the first'], { second: [], first: moved, empty: true });
@@ -246,6 +261,7 @@ app.whenReady().then(async () => {
   W(['W_movedNew', 'a terminal can be moved to a new window'], { third: ['6:agent-coding'], second: [] });
   W(['W_closeMove', 'closing a window can move its terminals to another one, still running'], { closed: true, first: [...moved, '5:agent-coding 5', '6:agent-coding 6'], second: [], ptys: 6 });
   check('an empty window closes without asking', out.W_emptyClosed === true && !out.W_askedForEmpty, [out.W_emptyClosed, out.W_askedForEmpty]);
+  check('closing a background terminal removes it from the Back trail', /^false\/\d+,6$/.test(out.navAfterClose || '') && !/5,6$/.test(out.navAfterClose), out.navAfterClose);
   W(['W_end', 'the first window is back to its four terminals'], moved);
   check('a terminal that fails to start leaves no empty pane behind', out.F_afterFailedCreate && out.F_afterFailedCreate.panes === 4 && out.F_afterFailedCreate.visible === 1, out.F_afterFailedCreate);
   console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
