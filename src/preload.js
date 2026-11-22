@@ -21,6 +21,9 @@ contextBridge.exposeInMainWorld('api', {
   onPtyExit: (handler) => on('pty:exit', handler),
   onPtyProcess: (handler) => on('pty:process', handler),
   onPtyCwd: (handler) => on('pty:cwd', handler),
+  // other windows of the app
+  moveTerminal: (id, where) => ipcRenderer.invoke('pty:move', id, where),
+  onAdopt: (handler) => on('pty:adopt', handler),
 
   // dialogs / app
   pickFolder: () => ipcRenderer.invoke('dialog:pickFolder'),

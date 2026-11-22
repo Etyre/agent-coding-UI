@@ -8,7 +8,7 @@
 // prints one PASS/FAIL line per check. Exit code 1 if any check fails.
 //
 // Each check is a bug that was once real; see "Gotchas learned" in the README.
-const { app, ipcMain, Menu, BrowserWindow } = require('electron');
+const { app, ipcMain, Menu, BrowserWindow, dialog } = require('electron');
 const Module = require('module');
 const fs = require('fs');
 const os = require('os');
@@ -72,9 +72,11 @@ app.whenReady().then(async () => {
   let win;
   while (!(win = TestBW.last)) await sleep(100);
   const wc = win.webContents;
-  const js = (code) => Promise.race([wc.executeJavaScript(`(async () => { ${code} })()`, true), new Promise((_, rej) => setTimeout(() => rej(new Error('js timeout: ' + code.slice(0, 80))), 15000))]);
+  const jsIn = (w) => (code) => Promise.race([w.executeJavaScript(`(async () => { ${code} })()`, true), new Promise((_, rej) => setTimeout(() => rej(new Error('js timeout: ' + code.slice(0, 80))), 15000))]);
+  const js = jsIn(wc);
   const PRE = `const li = (id) => document.querySelector('#terminal-list li[data-id="' + id + '"]'); const sleep = (ms) => new Promise((r) => setTimeout(r, ms));`;
-  const state = () => js(`return [...document.querySelectorAll('#terminal-list li')].map((li) => li.dataset.id + ':' + li.querySelector('.name-text').textContent)`);
+  const STATE = `return [...document.querySelectorAll('#terminal-list li')].map((li) => li.dataset.id + ':' + li.querySelector('.name-text').textContent)`;
+  const state = () => js(STATE);
   const waitBoot = async () => { for (let i = 0; i < 100; i++) { await sleep(200); try { if ((await state()).length) return; } catch (_) {} } };
   const click = async (x, y, n) => {
     for (let c = 1; c <= n; c++) {
@@ -159,6 +161,47 @@ app.whenReady().then(async () => {
     menu('Paste'); await sleep(1000);
     out.pasteWhileFocused = await pastedInTerminals();
 
+    // W: windows. A new one is empty and has its own terminals.
+    const loaded = async (w) => { for (let i = 0; i < 50; i++) { await sleep(200); try { if (await jsIn(w)(`return !!window.api && document.readyState === 'complete'`)) return; } catch (_) {} } };
+    const ptys = () => js(`return (await api.listPtys()).length`);
+    menu('New Window');
+    const win2 = TestBW.last;
+    const js2 = jsIn(win2.webContents);
+    await loaded(win2.webContents); await sleep(1500);
+    out.W_new = { second: await js2(STATE), first: await state(), empty: await js2(`return document.querySelector('#empty-state').classList.contains('visible')`) };
+    await js2(`document.querySelector('#new-terminal').click()`); await sleep(1500);
+    out.W_created = { second: await js2(STATE), first: await state() };
+    // Output goes to the window that has the terminal.
+    await js2(`api.writePty(5, 'echo WIN_$((20+2))\\r')`); await sleep(1000);
+    out.W_output = await js2(`return document.querySelector('.term-container.visible').textContent.includes('WIN_22')`);
+    // Move a terminal from the first window to the second (menu commands go to the window used last: the second).
+    await js2(`${PRE} li(5).click()`);
+    menu('Move Terminal to Next Window'); await sleep(2500);
+    out.W_movedNext = { second: await js2(STATE), first: await state() };
+    await js(`${PRE} li(5).click(); api.writePty(5, 'echo MOVED_$((1+2))\\r')`); await sleep(1500);
+    out.W_movedOutput = await js(`return document.querySelector('.term-container.visible').textContent.includes('MOVED_3')`);
+    // Each window keeps its own terminals across a reload.
+    await js2(`document.querySelector('#new-terminal').click()`); await sleep(1500);
+    await wc.reload(); await win2.webContents.reload(); await sleep(500); await waitBoot(); await loaded(win2.webContents); await sleep(3000);
+    out.W_reloaded = { second: await js2(STATE), first: await state() };
+    // Move to a new window.
+    menu('Move Terminal to New Window'); await sleep(500);
+    const win3 = TestBW.last;
+    await loaded(win3.webContents); await sleep(2500);
+    out.W_movedNew = { third: win3 !== win2 && (await jsIn(win3.webContents)(STATE)), second: await js2(STATE) };
+    // Closing a window that has terminals asks; "Move to Another Window" keeps them.
+    const realBox = dialog.showMessageBox;
+    dialog.showMessageBox = async () => ({ response: 0 });
+    win3.close(); await sleep(3000);
+    out.W_closeMove = { closed: win3.isDestroyed(), first: await state(), second: await js2(STATE), ptys: await ptys() };
+    // An empty window just closes, and menu commands return to the window before it.
+    dialog.showMessageBox = async () => { out.W_askedForEmpty = true; return { response: 2 }; };
+    win2.close(); await sleep(1000);
+    out.W_emptyClosed = win2.isDestroyed();
+    dialog.showMessageBox = realBox;
+    await js(`${PRE} li(6).querySelector('.close').click(); await sleep(300); li(5).querySelector('.close').click();`); await sleep(1500);
+    out.W_end = await state();
+
     // F: a terminal that fails to start must not leave a blank pane over the others.
     ipcMain.removeHandler('pty:create');
     ipcMain.handle('pty:create', () => { throw new Error('boom'); });
@@ -185,6 +228,17 @@ app.whenReady().then(async () => {
   check('multi-byte output arrives intact', out.J_len > 300000 && out.J_badChars === 0 && out.J_screenBadChars === 0, [out.J_len, out.J_badChars, out.J_screenBadChars]);
   check('Paste stays out of the terminal while another window of the app has the keyboard', out.pasteWhileUnfocused === 0, out.pasteWhileUnfocused);
   check('Paste goes to the terminal while its window has the keyboard', out.pasteWhileFocused === 1, out.pasteWhileFocused);
+  const W = (k, want) => check(k[1], same(out[k[0]], want), out[k[0]]);
+  W(['W_new', 'a new window is empty and takes no terminal from the first'], { second: [], first: moved, empty: true });
+  W(['W_created', 'a terminal started in a window belongs to that window only'], { second: ['5:agent-coding'], first: moved });
+  check('output reaches the window that has the terminal', out.W_output === true, out.W_output);
+  W(['W_movedNext', 'a terminal can be moved to the next window'], { second: [], first: [...moved, '5:agent-coding 5'] });
+  check('a moved terminal still works in its new window', out.W_movedOutput === true, out.W_movedOutput);
+  W(['W_reloaded', 'each window has its own terminals again after a reload'], { second: ['6:agent-coding'], first: [...moved, '5:agent-coding 5'] });
+  W(['W_movedNew', 'a terminal can be moved to a new window'], { third: ['6:agent-coding'], second: [] });
+  W(['W_closeMove', 'closing a window can move its terminals to another one, still running'], { closed: true, first: [...moved, '5:agent-coding 5', '6:agent-coding 6'], second: [], ptys: 6 });
+  check('an empty window closes without asking', out.W_emptyClosed === true && !out.W_askedForEmpty, [out.W_emptyClosed, out.W_askedForEmpty]);
+  W(['W_end', 'the first window is back to its four terminals'], moved);
   check('a terminal that fails to start leaves no empty pane behind', out.F_afterFailedCreate && out.F_afterFailedCreate.panes === 4 && out.F_afterFailedCreate.visible === 1, out.F_afterFailedCreate);
   console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
   finish();

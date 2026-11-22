@@ -128,6 +128,28 @@ is cleared when you press Enter or click away (both commit) or press Escape
 (discard). While the field has the keyboard, ⌘X, ⌘C, ⌘V and ⌘A act on it and
 not on the terminal.
 
+### Windows
+
+File → New Window (⌥⌘N) opens another window, added 2026-11-22. Each window
+has its own set of terminals and its own sidebar; a new window starts empty.
+File → Move Terminal to New Window / to Next Window carries the terminal in
+front to another window with everything in it still running.
+
+The main process gives each window a number and writes it into the saved
+details of every terminal started there (`meta.window`, kept by the host like
+the name and order). When a window loads it is handed only the terminals with
+its number, and a terminal's output is sent only to its window. A terminal
+whose number matches no open window goes to the oldest window, so none is left
+running out of sight. Moving a terminal changes its number; the window that
+gains it reads it from the host like after a reload.
+
+Closing a window that still has terminals, while others are open, asks whether
+to move them to another window or close them. Closing the last window quits
+the app and, like ⌘Q, leaves the terminals running. The open windows and their
+positions are saved in `windows.json` and all come back on the next launch,
+each with its terminals. Font size, sidebar width and sort mode are shared
+settings: a change in one window reaches the others when they next load.
+
 ### Sending images to Claude
 
 - **Paste**: take a screenshot to the clipboard (⌘⌃⇧4) and press ⌘V in the
@@ -144,7 +166,10 @@ not on the terminal.
 | --- | --- |
 | New terminal (default folder) | ⌘N |
 | New terminal in a chosen folder | ⌘⇧N, or right-click **New Terminal** |
+| New window (empty) | ⌥⌘N |
+| Move the terminal in front to another window | File → Move Terminal to New Window / Next Window |
 | Close terminal (asks first if a program is running) | ⌘W |
+| Close window | ⌘⇧W |
 | Rename terminal | ⌘R, or double-click its name |
 | Toggle sidebar | ⌘⇧L, or the icon in the title bar |
 | Toggle sidebar order (manual / attention first) | ⌘⇧A, or the label in the sidebar header |
@@ -164,7 +189,7 @@ not on the terminal.
 
 | File | Purpose |
 | --- | --- |
-| `src/main.js` | Electron main process: window, app menu, client for the terminal host, clipboard/drop helpers. |
+| `src/main.js` | Electron main process: windows and which terminals each one has, app menu, client for the terminal host, clipboard/drop helpers. |
 | `src/pty-host.js` | Long-lived terminal host: owns the PTYs (node-pty), buffers scrollback, tracks each shell's cwd and program, snapshots and restores terminals. |
 | `src/emoji.js` | The project-emoji picker: the app's one LLM call (`claude -p`, haiku), with the shared preamble and inbox check. Runnable on its own as the test path. |
 | `src/preload.js` | The small IPC bridge exposed to the page as `window.api`. |
@@ -195,6 +220,7 @@ terminal emulator is not the project.
     (Develop → Show Host Log)
   - `pty-host-state/` – the terminal snapshot (`sessions.json` plus one
     `scrollback-<id>.txt` per terminal)
+  - `windows.json` – the open windows (number and position), restored on launch
   - `Local Storage/` – Electron's localStorage, where the renderer keeps font
     size, sidebar width and collapsed state, sort mode, the project → emoji
     map (`projectEmojiPicks`) and rename drafts (`renameDraft:<id>`)
@@ -285,6 +311,22 @@ Restart Terminal Host (or accept the prompt on next launch).
   com.electron.agent-coding`, relaunch, and grant again.
 
 ## Gotchas learned
+
+- Windows (2026-11-22). The first version showed every terminal in every
+  window; Eli wanted separate sets, and that also turned out far simpler. The
+  shared version needs one answer per terminal query instead of one per
+  window, one pty size for copies in windows of different sizes, and the
+  attention dot kept in step. If windows ever share a terminal, expect all
+  three.
+- An empty window never called `updateTitle()`, the only place that shows "No
+  terminal open", so it was a blank pane. The page now calls it once on load.
+- The window list must not be saved when the last window closes or the app
+  quits with none left: that writes an empty list and the next launch forgets
+  the windows. It is saved while windows are open and left alone after.
+- Finding out which windows to reopen by asking the host for its terminals at
+  launch would be wrong: the host starts resuming Claude sessions at the first
+  `list` request, before any window can answer their colour query (the dark
+  colours gotcha below). Hence `windows.json`, which needs no host.
 
 - Until 2026-11-14 the app was ad-hoc signed. macOS files a privacy grant under
   the app's designated requirement, which for an ad-hoc signature is the

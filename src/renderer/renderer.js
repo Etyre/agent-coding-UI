@@ -3,6 +3,9 @@
 // terminals, sidebar, title bar). It talks to the main process only through
 // window.api (src/preload.js). UI settings and drafts are kept in localStorage,
 // which Electron stores under ~/Library/Application Support/Agent Coding/.
+//
+// Several windows can be open, each running this page with its own set of
+// terminals; the main process decides which terminals a window gets.
 (() => {
   const api = window.api;
 
@@ -269,6 +272,19 @@
       .catch(() => {});
   }
 
+  // Another window got an answer from Claude: show it here too.
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'projectEmojiPicks') return;
+    try {
+      emojiMap = JSON.parse(e.newValue || '{}') || {};
+    } catch (_) {
+      return;
+    }
+    for (const project of Object.keys(emojiMap)) placeholderEmojis.delete(project);
+    for (const s of terminals) renderItem(s);
+    updateTitle();
+  });
+
   const projectKey = (s) => s.project || s.name;
 
   function emojiFor(s) {
@@ -503,21 +519,29 @@
     return session;
   }
 
-  // Reconnect to the terminals the host kept alive across a reload / relaunch.
-  async function attachExisting() {
-    const existing = await api.listPtys();
-    if (!existing || !existing.length) return false;
+  // Reconnect to this window's terminals, which the host kept alive across a
+  // reload / relaunch. Also how a terminal moved here from another window
+  // arrives (`adopting`): it is then the one not shown yet, it goes to the end
+  // of the sidebar and comes to the front.
+  async function attachExisting(adopting = false) {
+    const existing = ((await api.listPtys()) || []).filter((x) => !byId(x.id));
+    if (!existing.length) return false;
     const orderOf = (x) => (x.meta && Number.isFinite(x.meta.order) ? x.meta.order : Number.MAX_SAFE_INTEGER);
     existing.sort((a, b) => orderOf(a) - orderOf(b) || a.id - b.id);
+    let last = null;
     for (const info of existing) {
+      // Its place in the other window's order means nothing here.
+      if (adopting && info.meta) delete info.meta.order;
       const parts = makeTerm();
-      openSession(info, parts, info.scrollback || '');
+      last = openSession(info, parts, info.scrollback || '');
     }
+    if (adopting) saveManualOrder();
     const remembered = Number(sessionStorage.getItem('activeId'));
-    const target = byId(remembered) || terminals[0];
+    const target = (adopting && last) || byId(remembered) || terminals[0];
     activate(target.id);
     return true;
   }
+  api.onAdopt(() => attachExisting(true));
 
   // ---------- Sidebar items ----------
 
@@ -951,6 +975,11 @@
     const s = byId(activeId);
     if (s) startRename(s);
   });
+  api.onMenu('move-terminal', async (where) => {
+    const s = byId(activeId);
+    // The terminal keeps running in the host; only this window lets go of it.
+    if (s && (await api.moveTerminal(s.id, where))) removeSession(s, false);
+  });
   api.onMenu('reveal-folder', () => {
     const s = byId(activeId);
     if (s) api.revealPath(s.cwd);
@@ -1128,6 +1157,9 @@
   (async () => {
     defaultCwd = await api.defaultCwd();
     const attached = await attachExisting();
-    if (!attached) await createTerminal(defaultCwd);
+    // A window opened with New Window stays empty until asked for a terminal.
+    const startsEmpty = new URLSearchParams(location.search).has('empty');
+    if (!attached && !startsEmpty) await createTerminal(defaultCwd);
+    updateTitle(); // shows "No terminal open" in a window left empty
   })();
 })();

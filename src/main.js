@@ -10,7 +10,7 @@
 // Log (this process and the emoji picker): ~/Library/Logs/agent-coding-ui.log.
 // Installed copy: /Applications/Agent Coding.app (npm run install_app).
 
-const { app, BrowserWindow, ipcMain, Menu, dialog, shell, nativeTheme, clipboard, webContents } = require('electron');
+const { app, BrowserWindow, ipcMain, Menu, dialog, shell, nativeTheme, clipboard, webContents, screen } = require('electron');
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
@@ -23,12 +23,53 @@ const { suggestEmoji } = require('./emoji');
 const DEFAULT_CWD = path.join(os.homedir(), 'Documents', 'agent-coding');
 const PTY_HOST_PATH = path.join(__dirname, 'pty-host.js');
 
+// Any number of windows can be open (File > New Window), each with its own
+// set of terminals. A window has a number (`key`) that its terminals carry in
+// their saved details (`meta.window`), which is how each terminal finds its
+// window again after a reload or relaunch. `windows` is in order of opening;
+// `mainWindow` is the one used last, where menu commands and dialogs go.
+const windows = [];
 let mainWindow = null;
+const owner = new Map(); // terminal id -> key of the window showing it
 
-function createWindow() {
-  mainWindow = new BrowserWindow({
-    width: 1200,
-    height: 800,
+// Which windows were open, and where, so a relaunch brings them all back.
+const windowsFile = () => path.join(app.getPath('userData'), 'windows.json');
+function readSavedWindows() {
+  try {
+    const saved = JSON.parse(fs.readFileSync(windowsFile(), 'utf8'));
+    return Array.isArray(saved) ? saved.filter((w) => w && Number.isInteger(w.key) && w.key > 0) : [];
+  } catch (_) {
+    return [];
+  }
+}
+// False for a saved position on a display that is no longer connected.
+function onScreen(b) {
+  if (!b || !(b.width > 0 && b.height > 0)) return false;
+  return screen.getAllDisplays().some(({ workArea: a }) => b.x < a.x + a.width - 80 && b.x + b.width > a.x + 80 && b.y >= a.y - 10 && b.y < a.y + a.height - 80);
+}
+let saveWindowsTimer = null;
+function saveWindows(only = windows) {
+  clearTimeout(saveWindowsTimer);
+  try {
+    const list = only.filter((w) => !w.isDestroyed()).map((w) => ({ key: w.windowKey, bounds: w.getNormalBounds() }));
+    fs.writeFileSync(windowsFile(), JSON.stringify(list));
+  } catch (_) {}
+}
+const saveWindowsSoon = () => {
+  clearTimeout(saveWindowsTimer);
+  saveWindowsTimer = setTimeout(() => saveWindows(), 500);
+};
+
+// `empty`: do not start a terminal in it when it has none (a new window, as
+// opposed to the app's first one). `key` and `bounds`: a window being restored.
+function createWindow({ key, bounds, empty = false } = {}) {
+  // A new window opens a little down and right of the one in use.
+  const from = !bounds && mainWindow && !mainWindow.isDestroyed() ? mainWindow.getNormalBounds() : null;
+  const place = bounds || (from ? { x: from.x + 28, y: from.y + 28, width: from.width, height: from.height } : {});
+  const win = new BrowserWindow({
+    ...place,
+    width: place.width || 1200,
+    height: place.height || 800,
     minWidth: 600,
     minHeight: 400,
     titleBarStyle: 'hiddenInset',
@@ -41,18 +82,92 @@ function createWindow() {
       spellcheck: false,
     },
   });
+  win.windowKey = key || windows.reduce((m, w) => Math.max(m, w.windowKey), 0) + 1;
+  windows.push(win);
+  mainWindow = win;
 
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'), empty ? { query: { empty: '1' } } : {});
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  win.on('focus', () => {
+    mainWindow = win;
   });
+  win.on('resize', saveWindowsSoon);
+  win.on('move', saveWindowsSoon);
+  win.on('close', (e) => closingWindow(win, e));
+  win.on('closed', () => {
+    windows.splice(windows.indexOf(win), 1);
+    if (mainWindow === win) mainWindow = windows[windows.length - 1] || null;
+    // Closing the last window quits the app, and so does ⌘Q: the windows
+    // open at that moment are the ones to bring back, so the list stays.
+    if (!quitting && windows.length) saveWindows();
+  });
+  saveWindowsSoon();
+  return win;
 }
 
+// Closing one window of several: its terminals would be left running with no
+// window to show them, so ask what to do with them first. (Closing the last
+// window quits the app, which keeps the terminals for the next launch.)
+function closingWindow(win, e) {
+  if (quitting || win.closeConfirmed || windows.length < 2) return;
+  const ids = [...owner].filter(([, key]) => key === win.windowKey).map(([id]) => id);
+  if (!ids.length) return;
+  e.preventDefault();
+  const n = ids.length === 1 ? 'its terminal' : `its ${ids.length} terminals`;
+  dialog
+    .showMessageBox(win, {
+      type: 'question',
+      buttons: ['Move to Another Window', 'Close Terminals', 'Cancel'],
+      defaultId: 0,
+      cancelId: 2,
+      message: `Close this window and ${n}?`,
+      detail: 'Moving keeps everything in them running, in another window. Closing ends the programs running in them.',
+    })
+    .then(({ response }) => {
+      if (response === 2 || win.isDestroyed()) return;
+      const target = windows.find((w) => w !== win && w === mainWindow) || windows.find((w) => w !== win);
+      for (const id of ids) {
+        if (response === 0) giveTerminal(id, target);
+        else killTerminal(id);
+      }
+      if (response === 0) target.webContents.send('pty:adopt');
+      win.closeConfirmed = true;
+      win.close();
+    });
+}
+
+// To the window in use (menu commands).
 function send(channel, ...args) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(channel, ...args);
   }
+}
+
+function sendAll(channel, ...args) {
+  for (const w of windows) {
+    if (!w.isDestroyed()) w.webContents.send(channel, ...args);
+  }
+}
+
+// To the window that shows this terminal. Before any window has listed the
+// terminal its owner is not known yet: then to all, and the ones that do not
+// have it ignore it.
+function sendToOwner(id, channel, ...args) {
+  const win = windows.find((w) => w.windowKey === owner.get(id));
+  if (!win) return sendAll(channel, id, ...args);
+  if (!win.isDestroyed()) win.webContents.send(channel, id, ...args);
+}
+
+const windowOf = (event) => BrowserWindow.fromWebContents(event.sender) || mainWindow;
+
+function giveTerminal(id, win) {
+  owner.set(id, win.windowKey);
+  if (host) host.send({ t: 'meta', id, meta: { window: win.windowKey } });
+}
+
+function killTerminal(id) {
+  owner.delete(id);
+  if (host) host.send({ t: 'kill', id });
 }
 
 // ---------- Terminal host client ----------
@@ -205,22 +320,24 @@ async function connectHost() {
   host.on('event', (msg) => {
     switch (msg.t) {
       case 'data':
-        return send('pty:data', msg.id, msg.data);
+        return sendToOwner(msg.id, 'pty:data', msg.data);
       case 'exit':
-        return send('pty:exit', msg.id, msg.exitCode);
+        sendToOwner(msg.id, 'pty:exit', msg.exitCode);
+        if (msg.exitCode === 0) owner.delete(msg.id); // its window closes it by itself
+        return;
       case 'process':
-        return send('pty:process', msg.id, msg.name);
+        return sendToOwner(msg.id, 'pty:process', msg.name);
       case 'cwd':
-        return send('pty:cwd', msg.id, msg.cwd, msg.project);
+        return sendToOwner(msg.id, 'pty:cwd', msg.cwd, msg.project);
     }
   });
   host.on('disconnected', () => {
     // Quitting with "close all terminals" shuts the host down on purpose;
     // reconnecting would start a fresh one behind the closing app.
     if (quitting) return;
-    send('host:disconnected');
+    sendAll('host:disconnected');
     // Try to come back (e.g. the host was restarted); the UI reattaches on reload.
-    setTimeout(() => connectHost().then(() => send('host:reconnected')).catch(() => {}), 1000);
+    setTimeout(() => connectHost().then(() => sendAll('host:reconnected')).catch(() => {}), 1000);
   });
   const info = await host.connect();
   if (info.sessions > 0 && info.version !== PtyHost.currentVersion()) {
@@ -249,30 +366,65 @@ async function restartHost() {
   host.send({ t: 'shutdown', keepState: true });
   await new Promise((r) => setTimeout(r, 300));
   await connectHost();
-  if (mainWindow) mainWindow.webContents.reload();
+  for (const w of windows) w.webContents.reload();
 }
 
 // ---------- IPC: terminals ----------
 
-ipcMain.handle('pty:list', async () => (host ? host.request({ t: 'list' }) : []));
+// The terminals of the window that asks. A terminal that belongs to no open
+// window (one from before there were several, or whose window is gone) goes
+// to the oldest window, so none is ever left running out of sight.
+ipcMain.handle('pty:list', async (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!host || !win) return [];
+  const all = (await host.request({ t: 'list' })) || [];
+  const keys = new Set(windows.map((w) => w.windowKey));
+  return all.filter((x) => {
+    const key = x.meta && x.meta.window;
+    if (keys.has(key)) owner.set(x.id, key);
+    else if (win === windows[0]) giveTerminal(x.id, win);
+    return owner.get(x.id) === win.windowKey;
+  });
+});
 
-ipcMain.handle('pty:create', async (_event, opts = {}) => {
+ipcMain.handle('pty:create', async (event, opts = {}) => {
   const cwd = resolveCwd(opts.cwd);
   const info = await host.request({ t: 'create', cwd, cols: opts.cols || 80, rows: opts.rows || 24 });
   if (!info || info.error) throw new Error((info && info.error) || 'the terminal host could not start a shell');
+  giveTerminal(info.id, windowOf(event));
   return info;
+});
+
+// Move a terminal to a new window ('new') or to the next one that is open
+// ('next'). Returns false when there is nowhere to move it; on true the
+// window that asked takes the terminal out of its own sidebar.
+ipcMain.handle('pty:move', (event, id, where) => {
+  const from = BrowserWindow.fromWebContents(event.sender);
+  if (!from || owner.get(id) !== from.windowKey) return false;
+  if (where === 'new') {
+    // The new window finds the terminal when it lists its own on loading.
+    const to = createWindow({ empty: true });
+    giveTerminal(id, to);
+    return true;
+  }
+  const to = windows[(windows.indexOf(from) + 1) % windows.length];
+  if (to === from) return false;
+  giveTerminal(id, to);
+  to.webContents.send('pty:adopt');
+  to.focus();
+  return true;
 });
 
 ipcMain.on('pty:write', (_event, id, data) => host && host.send({ t: 'write', id, data }));
 ipcMain.on('pty:resize', (_event, id, cols, rows, force) => host && host.send({ t: 'resize', id, cols, rows, force: !!force }));
-ipcMain.on('pty:kill', (_event, id) => host && host.send({ t: 'kill', id }));
+ipcMain.on('pty:kill', (_event, id) => killTerminal(id));
 ipcMain.on('pty:clear', (_event, id) => host && host.send({ t: 'clear', id }));
 ipcMain.on('pty:meta', (_event, id, meta) => host && host.send({ t: 'meta', id, meta }));
 
 // ---------- IPC: dialogs / app ----------
 
-ipcMain.handle('dialog:pickFolder', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+ipcMain.handle('dialog:pickFolder', async (event) => {
+  const result = await dialog.showOpenDialog(windowOf(event), {
     title: 'Open terminal in folder',
     defaultPath: DEFAULT_CWD,
     properties: ['openDirectory', 'createDirectory'],
@@ -281,8 +433,8 @@ ipcMain.handle('dialog:pickFolder', async () => {
   return result.filePaths[0];
 });
 
-ipcMain.handle('dialog:confirm', async (_event, { message, detail }) => {
-  const result = await dialog.showMessageBox(mainWindow, {
+ipcMain.handle('dialog:confirm', async (event, { message, detail }) => {
+  const result = await dialog.showMessageBox(windowOf(event), {
     type: 'warning',
     buttons: ['Close', 'Cancel'],
     defaultId: 1,
@@ -308,7 +460,16 @@ ipcMain.on('shell:revealPath', (_event, p) => {
 // The one LLM call in the app lives in src/emoji.js (plain Node, also runnable
 // on its own as the test path). It returns null to keep the placeholder.
 
-ipcMain.handle('emoji:suggest', (_event, opts = {}) => suggestEmoji(opts));
+//
+// Every window asks about the projects it shows, so the answers are kept here
+// for as long as the app runs: one project is one call, however many windows.
+const emojiAnswers = new Map(); // project -> promise of an emoji or null
+
+ipcMain.handle('emoji:suggest', (_event, opts = {}) => {
+  const key = opts.project || opts.cwd;
+  if (!emojiAnswers.has(key)) emojiAnswers.set(key, Promise.resolve(suggestEmoji(opts)).catch(() => null));
+  return emojiAnswers.get(key);
+});
 
 // ---------- Clipboard & dropped images ----------
 
@@ -404,6 +565,10 @@ function buildMenu() {
       submenu: [
         { label: 'New Terminal', accelerator: 'CmdOrCtrl+N', click: () => send('menu:new-terminal') },
         { label: 'New Terminal in Folder…', accelerator: 'CmdOrCtrl+Shift+N', click: () => send('menu:new-terminal-in-folder') },
+        { label: 'New Window', accelerator: 'CmdOrCtrl+Alt+N', click: () => createWindow({ empty: true }) },
+        { type: 'separator' },
+        { label: 'Move Terminal to New Window', click: () => send('menu:move-terminal', 'new') },
+        { label: 'Move Terminal to Next Window', click: () => send('menu:move-terminal', 'next') },
         { type: 'separator' },
         { label: 'Rename Terminal', accelerator: 'CmdOrCtrl+R', click: () => send('menu:rename-terminal') },
         { label: 'Reveal Folder in Finder', click: () => send('menu:reveal-folder') },
@@ -485,10 +650,7 @@ function buildMenu() {
         { role: 'toggleDevTools' },
       ],
     },
-    {
-      label: 'Window',
-      submenu: [{ role: 'minimize' }, { role: 'zoom' }, { type: 'separator' }, { role: 'front' }],
-    },
+    { role: 'windowMenu' }, // Minimize, Zoom, Bring All to Front and the list of open windows
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -502,12 +664,16 @@ app.whenReady().then(async () => {
   } catch (err) {
     dialog.showErrorBox('Terminal host failed to start', String(err && err.message ? err.message : err));
   }
-  createWindow();
+  // The windows that were open last time; the first is the one that starts a
+  // terminal when there is none at all.
+  const saved = readSavedWindows();
+  if (!saved.length) createWindow();
+  saved.forEach((w, i) => createWindow({ key: w.key, bounds: onScreen(w.bounds) ? w.bounds : null, empty: i > 0 }));
 
-  nativeTheme.on('updated', () => send('theme:changed', nativeTheme.shouldUseDarkColors));
+  nativeTheme.on('updated', () => sendAll('theme:changed', nativeTheme.shouldUseDarkColors));
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (windows.length === 0) createWindow();
   });
 });
 
@@ -518,5 +684,7 @@ app.on('window-all-closed', () => app.quit());
 
 app.on('before-quit', () => {
   quitting = true;
+  // With every terminal closed, the extra windows would come back empty.
+  if (windows.length) saveWindows(quitWithTerminals ? windows.slice(0, 1) : windows);
   if (quitWithTerminals && host) host.send({ t: 'shutdown', keepState: false });
 });
