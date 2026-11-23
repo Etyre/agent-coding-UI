@@ -6,3 +6,4 @@ dist/
 .env
 config.env
 config.json
+native/spaces/build/

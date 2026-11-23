@@ -5,11 +5,11 @@
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
-    "rebuild": "electron-rebuild -f -w node-pty",
+    "rebuild": "electron-rebuild -f -w node-pty && node-gyp rebuild -C native/spaces",
     "test-emoji": "node src/emoji.js",
     "test-ui": "electron test/ui.js",
-    "postinstall": "electron-rebuild -f -w node-pty",
-    "package": "electron-packager . \"Agent Coding\" --platform=darwin --arch=arm64 --icon=build/icon.icns --out=dist --overwrite --ignore=\"^/dist\" --ignore=\"^/test\" --ignore=\"^/build/icon.iconset\" --ignore=\"^/build/render-icon.js\"",
+    "postinstall": "electron-rebuild -f -w node-pty && (node-gyp rebuild -C native/spaces || echo 'native/spaces did not build: windows will not return to their desktops')",
+    "package": "electron-packager . \"Agent Coding\" --platform=darwin --arch=arm64 --icon=build/icon.icns --out=dist --overwrite --ignore=\"^/dist\" --ignore=\"^/test\" --ignore=\"^/native/spaces/build/(Release/(obj\\.target|\\.deps)|[^R])\" --ignore=\"^/build/icon.iconset\" --ignore=\"^/build/render-icon.js\"",
     "install_app": "npm run package && rm -rf \"/Applications/Agent Coding.app\" && cp -R \"dist/Agent Coding-darwin-arm64/Agent Coding.app\" /Applications/ && sh build/sign.sh \"/Applications/Agent Coding.app\""
   },
   "license": "MIT",

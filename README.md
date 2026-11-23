@@ -158,6 +158,19 @@ positions are saved in `windows.json` and all come back on the next launch,
 each with its terminals. Font size, sidebar width and sort mode are shared
 settings: a change in one window reaches the others when they next load.
 
+**Desktops.** Each window reopens on the Mission Control desktop it was on
+(added 2026-11-22). `windows.json` records the desktop with each window: on
+focus, every 30 seconds, and at quit, because dragging a window to another
+desktop sends the app no event. On launch a saved window is created hidden,
+put on its desktop, then shown; one that belongs on a desktop not in view is
+shown without taking the keyboard, so the screen does not switch desktops.
+macOS has no public API for any of this: `native/spaces/spaces.mm` is a small
+native addon around the window-server calls AppKit uses itself. If it is not
+built, or a future macOS stops honouring the calls, windows just open on the
+desktop in view. A desktop that has since been removed is treated the same
+way. Full-screen windows come back as ordinary windows on the last ordinary
+desktop they were seen on.
+
 ### Sending images to Claude
 
 - **Paste**: take a screenshot to the clipboard (⌘⌃⇧4) and press ⌘V in the
@@ -205,6 +218,7 @@ settings: a change in one window reaches the others when they next load.
 | `src/main.js` | Electron main process: windows and which terminals each one has, app menu, client for the terminal host, clipboard/drop helpers. |
 | `src/pty-host.js` | Long-lived terminal host: owns the PTYs (node-pty), buffers scrollback, tracks each shell's cwd and program, snapshots and restores terminals. |
 | `src/emoji.js` | The project-emoji picker: the app's one LLM call (`claude -p`, haiku), with the shared preamble and inbox check. Runnable on its own as the test path. |
+| `native/spaces/spaces.mm`, `binding.gyp` | Native addon: which desktop a window is on, and putting a window on one. Built by `npm run rebuild` into `native/spaces/build/` (not committed). |
 | `src/preload.js` | The small IPC bridge exposed to the page as `window.api`. |
 | `src/renderer/index.html` | The page: sidebar, title bar, terminal pane. |
 | `src/renderer/renderer.js` | The UI: xterm.js terminals, sidebar state and ordering, attention tracking, emoji display, rename drafts. |
@@ -324,6 +338,20 @@ Restart Terminal Host (or accept the prompt on next launch).
   com.electron.agent-coding`, relaunch, and grant again.
 
 ## Gotchas learned
+
+- Desktops (2026-11-22, macOS 26.6). Only the program that owns a window can
+  move it to another desktop: `CGSMoveWindowsToManagedSpace` called from a
+  separate helper process returns normally and does nothing. Called in-process
+  on a window that is not shown yet it works, and `showInactive()` afterwards
+  keeps the window there without switching desktops. Reading which desktop a
+  window is on works from any process.
+- Desktop ids (`ManagedSpaceID`) are what the calls take, but the uuid is what
+  to store; the first desktop of a display has an empty uuid, so the display's
+  identifier is stored with it.
+- Electron has no API for a window's window-server number; it is the middle
+  part of `win.getMediaSourceId()` ("window:1234:0").
+- The UI test sets `AGENT_CODING_NO_SPACES=1`: restoring a desktop calls
+  `show()`, which would put the hidden test windows on screen.
 
 - A copied file is not a copied picture. A screenshot tool that copies the
   file leaves only a reference on the clipboard: Electron reports the single

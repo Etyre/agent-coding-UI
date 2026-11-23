@@ -18,6 +18,7 @@ const P = path.join(__dirname, '..');
 const UD = fs.mkdtempSync(path.join(os.tmpdir(), 'acui-test-'));
 fs.writeFileSync(path.join(UD, '.zshrc'), "PS1='t%% '\n");
 process.env.ZDOTDIR = UD; // the test shells skip the user's own zsh setup and history
+process.env.AGENT_CODING_NO_SPACES = '1'; // never move or show the hidden test windows
 app.setPath('userData', UD);
 if (app.setActivationPolicy) app.setActivationPolicy('accessory'); // no Dock icon, no focus
 const emojiPath = require.resolve(P + '/src/emoji.js');

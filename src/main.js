@@ -33,6 +33,66 @@ const windows = [];
 let mainWindow = null;
 const owner = new Map(); // terminal id -> key of the window showing it
 
+// Desktops (Mission Control spaces): a small native addon that says which
+// desktop a window is on and can put a window on one (native/spaces/spaces.mm
+// says why it has to be native). Without it, or if macOS stops honouring it,
+// windows simply reopen on the desktop in view.
+let spaces = null;
+if (!process.env.AGENT_CODING_NO_SPACES) {
+  try {
+    spaces = require(path.join(__dirname, '..', 'native', 'spaces', 'build', 'Release', 'spaces.node'));
+    if (typeof spaces.moveWindow !== 'function') spaces = null; // this macOS lacks one of the calls
+  } catch (_) {
+    spaces = null;
+  }
+}
+const listSpaces = () => {
+  try {
+    return JSON.parse(spaces.list());
+  } catch (_) {
+    return [];
+  }
+};
+// The window server's number for a window, which Electron only gives out
+// inside the id it uses for screen capture ("window:1234:0").
+const windowNumber = (win) => Number(win.getMediaSourceId().split(':')[1]) || 0;
+
+// The desktop a window is on, in a form that still means something after a
+// reboot: the ids are only numbered for the session, the uuids last. (The
+// first desktop of a display has an empty uuid, hence the display with it.)
+function spaceOf(win) {
+  // Minimised or hidden, the window server may place it on whatever desktop
+  // is in view; that is not where it lives.
+  if (!spaces || win.isMinimized() || !win.isVisible()) return null;
+  try {
+    const id = spaces.windowSpace(windowNumber(win));
+    const s = listSpaces().find((x) => x.id === id && x.type === 0);
+    return s ? { id: s.id, uuid: s.uuid, display: s.display } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Put a window that is not shown yet on the desktop it was saved on, then
+// show it. Without taking the keyboard when that desktop is not the one in
+// view: activating a window there would make macOS switch desktops.
+function showOnSpace(win, saved) {
+  let shown = false;
+  try {
+    const all = listSpaces().filter((s) => s.type === 0);
+    const s = saved && (all.find((x) => x.uuid === saved.uuid && x.display === saved.display) || (saved.uuid ? null : all.find((x) => x.id === saved.id)));
+    if (s) {
+      spaces.moveWindow(windowNumber(win), s.id);
+      if (!s.current) {
+        win.showInactive();
+        shown = true;
+      }
+    }
+  } catch (_) {}
+  if (!shown) win.show();
+  return !shown; // true when it is on the desktop in view
+}
+
 // Which windows were open, and where, so a relaunch brings them all back.
 const windowsFile = () => path.join(app.getPath('userData'), 'windows.json');
 function readSavedWindows() {
@@ -49,11 +109,22 @@ function onScreen(b) {
   return screen.getAllDisplays().some(({ workArea: a }) => b.x < a.x + a.width - 80 && b.x + b.width > a.x + 80 && b.y >= a.y - 10 && b.y < a.y + a.height - 80);
 }
 let saveWindowsTimer = null;
+let lastSavedWindows = '';
 function saveWindows(only = windows) {
   clearTimeout(saveWindowsTimer);
   try {
-    const list = only.filter((w) => !w.isDestroyed()).map((w) => ({ key: w.windowKey, bounds: w.getNormalBounds() }));
-    fs.writeFileSync(windowsFile(), JSON.stringify(list));
+    const list = only
+      .filter((w) => !w.isDestroyed())
+      .map((w) => {
+        // A window in full screen or minimised has no ordinary desktop just
+        // now: keep the last one it was seen on.
+        w.lastSpace = spaceOf(w) || w.lastSpace || null;
+        return { key: w.windowKey, bounds: w.getNormalBounds(), space: w.lastSpace };
+      });
+    const text = JSON.stringify(list);
+    if (text === lastSavedWindows) return;
+    fs.writeFileSync(windowsFile(), text);
+    lastSavedWindows = text;
   } catch (_) {}
 }
 const saveWindowsSoon = () => {
@@ -63,7 +134,7 @@ const saveWindowsSoon = () => {
 
 // `empty`: do not start a terminal in it when it has none (a new window, as
 // opposed to the app's first one). `key` and `bounds`: a window being restored.
-function createWindow({ key, bounds, empty = false } = {}) {
+function createWindow({ key, bounds, space, empty = false } = {}) {
   // A new window opens a little down and right of the one in use.
   const from = !bounds && mainWindow && !mainWindow.isDestroyed() ? mainWindow.getNormalBounds() : null;
   const place = bounds || (from ? { x: from.x + 28, y: from.y + 28, width: from.width, height: from.height } : {});
@@ -73,6 +144,7 @@ function createWindow({ key, bounds, empty = false } = {}) {
     height: place.height || 800,
     minWidth: 600,
     minHeight: 400,
+    show: !(space && spaces), // a window going back to its desktop is placed first, then shown
     titleBarStyle: 'hiddenInset',
     trafficLightPosition: { x: 14, y: 14 },
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#ffffff',
@@ -84,6 +156,8 @@ function createWindow({ key, bounds, empty = false } = {}) {
     },
   });
   win.windowKey = key || windows.reduce((m, w) => Math.max(m, w.windowKey), 0) + 1;
+  win.lastSpace = space || null;
+  win.inView = space && spaces ? showOnSpace(win, space) : true;
   windows.push(win);
   mainWindow = win;
 
@@ -91,6 +165,7 @@ function createWindow({ key, bounds, empty = false } = {}) {
 
   win.on('focus', () => {
     mainWindow = win;
+    saveWindowsSoon(); // it may have been dragged to another desktop since
   });
   win.on('resize', saveWindowsSoon);
   win.on('move', saveWindowsSoon);
@@ -110,6 +185,7 @@ function createWindow({ key, bounds, empty = false } = {}) {
 // window to show them, so ask what to do with them first. (Closing the last
 // window quits the app, which keeps the terminals for the next launch.)
 function closingWindow(win, e) {
+  if (!quitting && windows.length === 1) saveWindows(); // the last one: this quits the app
   if (quitting || win.closeConfirmed || windows.length < 2) return;
   const ids = [...owner].filter(([, key]) => key === win.windowKey).map(([id]) => id);
   if (!ids.length) return;
@@ -693,7 +769,15 @@ app.whenReady().then(async () => {
   // terminal when there is none at all.
   const saved = readSavedWindows();
   if (!saved.length) createWindow();
-  saved.forEach((w, i) => createWindow({ key: w.key, bounds: onScreen(w.bounds) ? w.bounds : null, empty: i > 0 }));
+  // A window whose saved position is off every screen opens in the default
+  // place, and then on the desktop in view: its old desktop may belong to a
+  // display its new position is not on.
+  saved.forEach((w, i) => createWindow({ key: w.key, bounds: onScreen(w.bounds) ? w.bounds : null, space: onScreen(w.bounds) ? w.space : null, empty: i > 0 }));
+  // Menu commands go to a window that can be seen, if there is one.
+  mainWindow = windows.filter((w) => w.inView).pop() || mainWindow;
+  // Moving a window to another desktop tells the app nothing, so look now
+  // and then; the list is written only when it has changed.
+  setInterval(() => windows.length && !quitting && saveWindows(), 30000);
 
   nativeTheme.on('updated', () => sendAll('theme:changed', nativeTheme.shouldUseDarkColors));
 
