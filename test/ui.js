@@ -174,6 +174,30 @@ app.whenReady().then(async () => {
     menu('Back'); await sleep(200); out.nav.push(await front());
     await js(`${PRE} li(1).click()`); await sleep(300);
 
+    // The sidebar filter: hides what does not match, Enter opens the first match,
+    // the text survives a reload, ⌘1 follows the filtered list, Escape clears it.
+    const shown = `return [...document.querySelectorAll('#terminal-list li:not(.filtered-out)')].map((li) => li.dataset.id).join()`;
+    menu('Filter Projects'); await sleep(200);
+    out.filterFocused = await js(`return document.activeElement === document.querySelector('#sidebar-filter')`);
+    await js(`${PRE} const f = document.querySelector('#sidebar-filter'); f.value = li(3).querySelector('.name-text').textContent; f.dispatchEvent(new Event('input'));
+      f.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`); await sleep(300);
+    out.filter = { shown: await js(shown), active: await js(`return document.querySelector('#terminal-list li.active').dataset.id`) };
+    await wc.reload(); await sleep(500); await waitBoot(); await sleep(2500);
+    out.filterAfterReload = { shown: await js(shown), value: await js(`return document.querySelector('#sidebar-filter').value.length > 0`) };
+    await js(`${PRE} li(1).click()`); await sleep(200);
+    menu('Terminal 1'); await sleep(300);
+    out.filterSelect1 = await js(`return document.querySelector('#terminal-list li.active').dataset.id`);
+    // With the keyboard in the filter, ⌘1 hands it to the terminal it opens.
+    await js(`document.querySelector('#sidebar-filter').focus()`);
+    menu('Terminal 1'); await sleep(400);
+    out.filterKeyboardLeaves = await js(`return document.activeElement !== document.querySelector('#sidebar-filter')`);
+    // A folder path does not make every terminal match.
+    await js(`const f = document.querySelector('#sidebar-filter'); f.value = 'zz-no-such-project'; f.dispatchEvent(new Event('input'))`); await sleep(100);
+    out.filterNone = await js(`const m = document.querySelector('.filter-empty'); return { shown: [...document.querySelectorAll('#terminal-list li:not(.filtered-out)')].length, msg: !!m && !m.hidden }`);
+    await js(`document.querySelector('#sidebar-filter').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`); await sleep(200);
+    out.filterCleared = { shown: await js(shown), saved: await js(`return Object.keys(localStorage).filter((k) => k.startsWith('sidebarFilter:')).length`) };
+    await js(`${PRE} li(1).click()`); await sleep(300);
+
     // A copied file is pasted as its path, escaped like a dropped file, and wins over the text.
     ipcMain.removeHandler('clipboard:read');
     ipcMain.handle('clipboard:read', () => ({ text: 'NAMEONLY', hasImage: false, files: ['/tmp/shot 😀.png'] }));
@@ -251,6 +275,13 @@ app.whenReady().then(async () => {
   check('Paste stays out of the terminal while another window of the app has the keyboard', out.pasteWhileUnfocused === 0, out.pasteWhileUnfocused);
   check('Paste goes to the terminal while its window has the keyboard', out.pasteWhileFocused === 1, out.pasteWhileFocused);
   check('Back and Forward retrace the terminals that were in front, across a reload', out.nav && /^3<,2<>,1<?>,2<>,2<>,4<,2<>$/.test(out.nav.join(',')), out.nav);
+  check('Filter Projects puts the keyboard in the sidebar filter', out.filterFocused === true, out.filterFocused);
+  check('the filter shows only matching terminals and Enter opens the first', same(out.filter, { shown: '3', active: '3' }), out.filter);
+  check('the filter text survives a reload', same(out.filterAfterReload, { shown: '3', value: true }), out.filterAfterReload);
+  check('⌘1 follows the filtered list', out.filterSelect1 === '3', out.filterSelect1);
+  check('a terminal opened from the filter gets the keyboard', out.filterKeyboardLeaves === true, out.filterKeyboardLeaves);
+  check('nothing matching hides every terminal and says so', same(out.filterNone, { shown: 0, msg: true }), out.filterNone);
+  check('Escape clears the filter and its saved draft', same(out.filterCleared, { shown: '4,1,2,3', saved: 0 }), out.filterCleared);
   check('a copied file is pasted as its path', same(out.pasteFile, { path: 1, text: 0 }), out.pasteFile);
   const W = (k, want) => check(k[1], same(out[k[0]], want), out[k[0]]);
   W(['W_new', 'a new window is empty and takes no terminal from the first'], { second: [], first: moved, empty: true });

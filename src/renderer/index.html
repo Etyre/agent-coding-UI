@@ -11,6 +11,10 @@
   <div id="app">
     <aside id="sidebar">
       <div class="sidebar-drag"></div>
+      <div class="sidebar-search">
+        <!-- Project names are identifiers, so no spell-check underlines. -->
+        <input id="sidebar-filter" type="search" placeholder="Filter projects" spellcheck="false" autocomplete="off" title="Filter terminals by project, folder or program (⌘F) · Enter opens the first match · Esc clears" />
+      </div>
       <div class="sidebar-header">
         <span>Terminals</span>
         <button id="sort-toggle" class="sort-btn" title="Sort: manual order (drag to reorder). Click to put terminals that need attention on top."></button>

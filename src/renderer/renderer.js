@@ -318,6 +318,85 @@
       .map(([t]) => t);
   }
 
+  // ---------- Filter ----------
+  //
+  // The search field at the top of the sidebar hides terminals whose name,
+  // project, folder or program does not contain what was typed. The text is a
+  // draft like any other field: saved on every keystroke, keyed to this window
+  // (its number is stable across relaunches), and cleared only by emptying it
+  // or pressing Escape.
+  const filterInput = $('#sidebar-filter');
+  const windowKey = new URLSearchParams(location.search).get('window') || '1';
+  const filterKey = `sidebarFilter:${windowKey}`;
+  try {
+    filterInput.value = localStorage.getItem(filterKey) || '';
+  } catch (_) {}
+  const filterText = () => filterInput.value.trim().toLowerCase();
+
+  function matchesFilter(s, q = filterText()) {
+    if (!q) return true;
+    // Only the part of the folder below the default one (or its last name):
+    // the whole path would make "users" or "agent" match every terminal.
+    let where = s.cwd || '';
+    if (defaultCwd && where.startsWith(defaultCwd + '/')) where = where.slice(defaultCwd.length + 1);
+    else where = where.split('/').pop();
+    const hay = [s.name, s.project, where, s.process, s.title, emojiMap[projectKey(s)]];
+    return hay.some((h) => h && String(h).toLowerCase().includes(q));
+  }
+
+  // What ⌘1…9 and next / previous step through: the shown order, less what
+  // the filter hides.
+  const visibleOrder = () => displayOrder().filter((t) => matchesFilter(t));
+
+  let filterEmptyEl = null;
+  function applyFilter() {
+    const q = filterText();
+    let shown = 0;
+    for (const t of terminals) {
+      if (!t.li) continue;
+      // An item being renamed stays: hiding it would strand its field.
+      const ok = matchesFilter(t, q) || !!t.li.querySelector('.name-input');
+      t.li.classList.toggle('filtered-out', !ok);
+      if (ok) shown++;
+    }
+    const none = q && terminals.length && !shown;
+    if (none && !filterEmptyEl) {
+      filterEmptyEl = document.createElement('div');
+      filterEmptyEl.className = 'filter-empty';
+      list.before(filterEmptyEl);
+    }
+    if (filterEmptyEl) {
+      filterEmptyEl.hidden = !none;
+      filterEmptyEl.textContent = 'No matching terminals';
+    }
+  }
+
+  function clearFilter() {
+    if (!filterInput.value) return;
+    filterInput.value = '';
+    filterInput.dispatchEvent(new Event('input'));
+  }
+
+  filterInput.addEventListener('input', () => {
+    try {
+      if (filterInput.value) localStorage.setItem(filterKey, filterInput.value);
+      else localStorage.removeItem(filterKey);
+    } catch (_) {}
+    applyFilter();
+  });
+  filterInput.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') {
+      clearFilter();
+      focusActive();
+    } else if (e.key === 'Enter') {
+      if (e.isComposing) return; // Enter that confirms an IME composition
+      const first = visibleOrder()[0];
+      if (first) activate(first.id);
+      else focusActive();
+    }
+  });
+
   // Re-append the <li>s in display order (cheap; the DOM only moves what changed).
   function layoutList() {
     const ordered = displayOrder();
@@ -326,6 +405,7 @@
       if (list.children[i] !== t.li) list.insertBefore(t.li, list.children[i] || null);
       t.li.draggable = sortMode === 'manual';
     });
+    applyFilter();
   }
 
   function saveManualOrder() {
@@ -359,6 +439,8 @@
   // ---------- Terminal creation ----------
 
   async function createTerminal(cwd) {
+    // A new terminal should not open hidden by the filter.
+    clearFilter();
     const probe = makeTerm();
     let info;
     try {
@@ -537,6 +619,7 @@
     }
     if (adopting) saveManualOrder();
     const remembered = Number(sessionStorage.getItem('activeId'));
+    if (adopting && last && !matchesFilter(last)) clearFilter();
     const target = (adopting && last) || byId(remembered) || terminals[0];
     activate(target.id);
     return true;
@@ -650,6 +733,7 @@
     li.classList.toggle('exited', s.exited);
     for (const st of ['idle', 'running', 'waiting']) li.classList.toggle(`state-${st}`, s.state === st);
     if (sortMode === 'attention') layoutList();
+    else applyFilter();
     s.statusEl.title = s.exited ? 'Exited' : s.state === 'running' ? 'Working' : s.attention ? 'Waiting for you: unread output' : '';
   }
 
@@ -802,7 +886,7 @@
       fitActive();
       // Not while a name is being edited: the double-click that opens the
       // rename field also selects the terminal, and this runs after it.
-      if (!editingInput()) s.term.focus();
+      if (!document.querySelector('.name-input')) s.term.focus();
       clearIfRead(s); // already at the end: nothing left to read
     });
   }
@@ -870,8 +954,10 @@
     s.term.dispose();
     s.el.remove();
     s.li.remove();
+    applyFilter(); // may leave nothing matching
     if (activeId === s.id) {
-      const next = terminals[Math.min(idx, terminals.length - 1)];
+      const shown = visibleOrder();
+      const next = shown.find((t) => terminals.indexOf(t) >= idx) || shown[shown.length - 1] || terminals[Math.min(idx, terminals.length - 1)];
       activeId = null;
       if (next) activate(next.id);
       else updateTitle();
@@ -1035,9 +1121,11 @@
 
   const step = (dir) => {
     if (terminals.length < 2) return;
-    const order = displayOrder();
+    const order = visibleOrder();
+    if (!order.length) return;
     const idx = order.findIndex((t) => t.id === activeId);
-    const next = order[(idx + dir + order.length) % order.length];
+    // From a terminal the filter hides, step to the first / last match.
+    const next = idx === -1 ? order[dir > 0 ? 0 : order.length - 1] : order[(idx + dir + order.length) % order.length];
     activate(next.id);
   };
 
@@ -1046,7 +1134,9 @@
   api.onMenu('close-terminal', () => activeId != null && closeTerminal(activeId));
   api.onMenu('rename-terminal', () => {
     const s = byId(activeId);
-    if (s) startRename(s);
+    if (!s) return;
+    if (!matchesFilter(s)) clearFilter(); // a field in a hidden item cannot take the keyboard
+    startRename(s);
   });
   api.onMenu('move-terminal', async (where) => {
     const s = byId(activeId);
@@ -1063,9 +1153,14 @@
   api.onMenu('next-terminal', () => step(1));
   api.onMenu('prev-terminal', () => step(-1));
   api.onMenu('select-index', (n) => {
-    const order = displayOrder();
+    const order = visibleOrder();
     const t = n === 9 ? order[order.length - 1] : order[n - 1];
     if (t) activate(t.id);
+  });
+  api.onMenu('find', () => {
+    if (sidebar.classList.contains('collapsed')) setSidebarCollapsed(false);
+    filterInput.focus();
+    filterInput.select();
   });
   api.onMenu('toggle-sort', () => setSortMode(sortMode === 'attention' ? 'manual' : 'attention'));
   api.onMenu('font-size', (d) => setFontSize(d));
@@ -1078,8 +1173,8 @@
     // output set up the screen and would be lost to a reload.
     if (!isProgram(s)) api.clearPty(s.id);
   });
-  // Copy, Paste and Select All belong to the rename field while it has the
-  // keyboard. Sent to the terminal instead, ⌘C would interrupt the program
+  // Copy, Paste and Select All belong to a text field (the rename field or
+  // the sidebar filter) while it has the keyboard. Sent to the terminal instead, ⌘C would interrupt the program
   // running there and ⌘V would paste into it.
   api.onMenu('copy', async () => {
     const input = editingInput();

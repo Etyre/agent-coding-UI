@@ -128,6 +128,16 @@ is cleared when you press Enter or click away (both commit) or press Escape
 (discard). While the field has the keyboard, ⌘X, ⌘C, ⌘V and ⌘A act on it and
 not on the terminal.
 
+**Filtering.** The search field at the top of the sidebar (⌘F) hides every
+terminal whose name, project, folder, program or emoji does not contain what
+you type (case does not matter). Enter opens the first match and hands the
+keyboard to it; Escape clears the field. While a filter is in place, ⌘1…⌘9
+and next/previous step only through the terminals it shows. The text is
+saved on every keystroke, keyed to the window's number, so it comes back
+after a reload or a relaunch; emptying the field or pressing Escape forgets
+it. Starting a new terminal clears the filter so the new one is not hidden.
+Added 2026-11-29.
+
 **Back and forward.** The two arrows in the title bar (⌘[ and ⌘]) retrace
 the terminals this window has had in front, like a browser's history: Back
 returns to the one you were in before, Forward undoes that, and choosing a
@@ -197,6 +207,7 @@ desktop they were seen on.
 | Close window | ⌘⇧W |
 | Rename terminal | ⌘R, or double-click its name |
 | Toggle sidebar | ⌘⇧L, or the icon in the title bar |
+| Filter the sidebar by project | ⌘F (Enter opens the first match, Esc clears) |
 | Back / forward through the terminals you were in | ⌘[ / ⌘], or the arrows in the title bar |
 | Toggle sidebar order (manual / attention first) | ⌘⇧A, or the label in the sidebar header |
 | Next / previous terminal | ⌘⇧] / ⌘⇧[ |
@@ -250,7 +261,8 @@ terminal emulator is not the project.
   - `windows.json` – the open windows (number and position), restored on launch
   - `Local Storage/` – Electron's localStorage, where the renderer keeps font
     size, sidebar width and collapsed state, sort mode, the project → emoji
-    map (`projectEmojiPicks`) and rename drafts (`renameDraft:<id>`)
+    map (`projectEmojiPicks`), rename drafts (`renameDraft:<id>`) and each
+    window's sidebar filter (`sidebarFilter:<window number>`)
 - Main-process log (emoji picker, LLM inbox checks): `~/Library/Logs/agent-coding-ui.log`
 - Pasted and dropped images: `$TMPDIR/agent-coding-ui-images/`
 - Shared LLM pieces it reads at runtime: `~/Documents/agent-coding/shared/`

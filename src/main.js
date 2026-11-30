@@ -161,7 +161,11 @@ function createWindow({ key, bounds, space, empty = false } = {}) {
   windows.push(win);
   mainWindow = win;
 
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'), empty ? { query: { empty: '1' } } : {});
+  // The window's number goes in the URL so the page can key its own saved state
+  // (the sidebar filter) to this window, which keeps its number across relaunches.
+  const query = { window: String(win.windowKey) };
+  if (empty) query.empty = '1';
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'), { query });
 
   win.on('focus', () => {
     mainWindow = win;
@@ -175,7 +179,13 @@ function createWindow({ key, bounds, space, empty = false } = {}) {
     if (mainWindow === win) mainWindow = windows[windows.length - 1] || null;
     // Closing the last window quits the app, and so does ⌘Q: the windows
     // open at that moment are the ones to bring back, so the list stays.
-    if (!quitting && windows.length) saveWindows();
+    if (!quitting && windows.length) {
+      saveWindows();
+      // Its number will be handed out again; the next window to get it must
+      // not start with this one's filter. localStorage is shared, so any
+      // window can forget it.
+      windows[0].webContents.executeJavaScript(`localStorage.removeItem('sidebarFilter:${win.windowKey}')`).catch(() => {});
+    }
   });
   saveWindowsSoon();
   return win;
@@ -693,6 +703,7 @@ function buildMenu() {
       label: 'View',
       submenu: [
         { label: 'Toggle Sidebar', accelerator: 'CmdOrCtrl+Shift+L', click: () => send('menu:toggle-sidebar') },
+        { label: 'Filter Projects', accelerator: 'CmdOrCtrl+F', click: () => send('menu:find') },
         { label: 'Sort Sidebar: Attention First / Manual', accelerator: 'CmdOrCtrl+Shift+A', click: () => send('menu:toggle-sort') },
         { type: 'separator' },
         { label: 'Back', accelerator: 'CmdOrCtrl+[', click: () => send('menu:back') },
