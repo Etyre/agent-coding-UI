@@ -519,6 +519,11 @@
       seenScreen: null, // screen text as of the last time the user read this terminal
       settleTimer: null,
       ignoreOutputUntil: 0,
+      restoredUntil: 0, // output that ends before this is the reattach repaint
+      lastOutputAt: 0,
+      // Restored by a new host from its snapshot and still at the shell: the
+      // host is about to type `claude --resume` here (see onPtyProcess).
+      resumeAfter: 0,
       replaying: false, // true while saved scrollback is being written to xterm
     };
     terminals.push(session);
@@ -547,6 +552,7 @@
     term.onResize(({ cols, rows }) => api.resizePty(id, cols, rows));
     // Claude Code rings the bell when it finishes and wants you back.
     term.onBell(() => {
+      if (session.replaying) return; // a bell from long ago, in the scrollback
       setState(session, 'waiting');
       markAttention(session);
       renderItem(session);
@@ -596,6 +602,14 @@
         // above is about to cause.
         session.seenScreen = screenText(session);
         session.ignoreOutputUntil = Date.now() + 1500;
+        // The repaint can come later than that: on a relaunch every terminal
+        // replays at once, and the program repaints twice (the poke is two
+        // resizes). Output that has stopped by then is the repaint, so it is
+        // taken as seen rather than earning a dot (see noteOutput).
+        session.restoredUntil = Date.now() + RESTORE_GRACE_MS;
+        // The banner is the last thing in a terminal the host has just
+        // recreated; anything later in the scrollback means it is old news.
+        if (SHELL_NAMES.has(session.process) && scrollback.slice(-4096).includes('[restored from ')) session.resumeAfter = Date.now();
       });
     }
     return session;
@@ -967,6 +981,7 @@
   // ---------- PTY events ----------
 
   const QUIET_MS = 1500; // no output for this long = the program is waiting
+  const RESTORE_GRACE_MS = 8000; // after a reattach, see openSession
 
   const isProgram = (s) => s.process && !SHELL_NAMES.has(s.process) && !s.exited;
 
@@ -978,6 +993,7 @@
 
   function noteOutput(s) {
     if (Date.now() < s.ignoreOutputUntil) return;
+    s.lastOutputAt = Date.now();
     if (!isProgram(s)) {
       setState(s, 'idle');
       return;
@@ -986,7 +1002,11 @@
     clearTimeout(s.settleTimer);
     s.settleTimer = setTimeout(() => {
       if (!isProgram(s)) return setState(s, 'idle');
-      if (screenChanged(s)) markAttention(s);
+      // Output that stopped during the scrollback replay or the reattach
+      // grace was the repaint, not news. (A replay still going has no
+      // seenScreen yet, so a comparison would always say "changed".)
+      if (s.replaying || s.lastOutputAt < s.restoredUntil) s.seenScreen = screenText(s);
+      else if (screenChanged(s)) markAttention(s);
       setState(s, 'waiting');
       renderItem(s);
     }, QUIET_MS);
@@ -1038,6 +1058,10 @@
       if (wasProgram) markAttention(s);
       s.state = 'idle';
     } else if (!wasProgram) {
+      // The host resuming Claude after a restart: about twenty of them start
+      // at once and take a while to draw the conversation. That is not news.
+      if (s.resumeAfter && Date.now() - s.resumeAfter < 60000) s.restoredUntil = Date.now() + 2 * RESTORE_GRACE_MS;
+      s.resumeAfter = 0;
       noteOutput(s); // a program just started
     }
     renderItem(s);

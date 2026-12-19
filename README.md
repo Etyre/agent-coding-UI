@@ -105,7 +105,13 @@ The icon in front of the name shows what the terminal is doing:
   chrome: the notices in the status row above the input box, the suggested
   follow-up that appears in the box after a reply, and the key hints in the
   footer all come and go on their own. Only the transcript above the input
-  box counts, so a program going quiet after those earns no dot.
+  box counts, so a program going quiet after those earns no dot. Nor does
+  the repaint after a reload or relaunch: output that stops within 8 seconds
+  of a terminal reattaching is taken as already seen, and so is output that
+  stops while its scrollback is still being replayed. After a host restart
+  the grace is 16 seconds from the moment `claude --resume` starts, since
+  every resumed session draws its conversation at once. The price is that a
+  program that really finishes inside the grace gets no dot either.
 - **hollow ring** – a program finished and dropped back to the shell while you
   were not looking.
 
@@ -350,6 +356,14 @@ Restart Terminal Host (or accept the prompt on next launch).
   com.electron.agent-coding`, relaunch, and grant again.
 
 ## Gotchas learned
+
+- A relaunch put a dot on every Claude terminal (2026-12-18). On reattach the
+  app pokes each program to repaint and ignored output for 1.5 s after the
+  replay, but with ~20 terminals replaying at once the repaint arrived later,
+  and its screen differed from the replay, so it read as news. The poke is
+  two resizes, so there are two repaints. Now everything that goes quiet
+  within 8 s of the replay counts as seen; `test/ui.js` covers it with a fake
+  program that repaints 2.5 s after each resize.
 
 - Desktops (2026-11-22, macOS 26.6). Only the program that owns a window can
   move it to another desktop: `CGSMoveWindowsToManagedSpace` called from a

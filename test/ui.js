@@ -248,6 +248,28 @@ app.whenReady().then(async () => {
     out.navAfterClose = await js(`return window.__nav`);
     out.W_end = await state();
 
+    // R: a full-screen program whose repaint after a reload arrives late and
+    // differs from the replayed screen (Claude Code with many terminals
+    // reattaching at once) earns no dot; real output afterwards still does.
+    const fake = path.join(UD, 'repaint.py');
+    fs.writeFileSync(fake, [
+      'import signal, sys, time',
+      'n = [0]',
+      'def draw(): sys.stdout.write("\\x1b[2J\\x1b[H" + "frame %d\\n" % n[0]); sys.stdout.flush()',
+      'def winch(*_): time.sleep(2.5); n[0] += 1; draw()',
+      'signal.signal(signal.SIGWINCH, winch)',
+      'draw()',
+      'for line in sys.stdin: sys.stdout.write("NEWS " + line); sys.stdout.flush()',
+    ].join('\n'));
+    await js(`${PRE} li(1).click(); await sleep(200); api.writePty(2, 'python3 ${fake}\\r')`); await sleep(4000);
+    await wc.reload(); await sleep(500); await waitBoot(); await sleep(9000);
+    const dot = () => js(`${PRE} return li(2).classList.contains('attention')`);
+    out.R_noDotAfterReload = await dot();
+    await sleep(1000); // past the reattach grace
+    await js(`api.writePty(2, 'hello\\r')`); await sleep(2500);
+    out.R_dotForRealOutput = await dot();
+    await js(`api.writePty(2, '\\x03')`); await sleep(500);
+
     // F: a terminal that fails to start must not leave a blank pane over the others.
     ipcMain.removeHandler('pty:create');
     ipcMain.handle('pty:create', () => { throw new Error('boom'); });
@@ -295,6 +317,8 @@ app.whenReady().then(async () => {
   check('an empty window closes without asking', out.W_emptyClosed === true && !out.W_askedForEmpty, [out.W_emptyClosed, out.W_askedForEmpty]);
   check('closing a background terminal removes it from the Back trail', /^false\/\d+,6$/.test(out.navAfterClose || '') && !/5,6$/.test(out.navAfterClose), out.navAfterClose);
   W(['W_end', 'the first window is back to its four terminals'], moved);
+  check('a late, different repaint after a reload earns no dot', out.R_noDotAfterReload === false, out.R_noDotAfterReload);
+  check('real output after the reload still earns a dot', out.R_dotForRealOutput === true, out.R_dotForRealOutput);
   check('a terminal that fails to start leaves no empty pane behind', out.F_afterFailedCreate && out.F_afterFailedCreate.panes === 4 && out.F_afterFailedCreate.visible === 1, out.F_afterFailedCreate);
   console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
   finish();
