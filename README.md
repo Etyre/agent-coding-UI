@@ -119,8 +119,15 @@ The icon in front of the name shows what the terminal is doing:
 orders (also ⌘⇧A):
 
 - **manual** – drag items to reorder them; the order is remembered.
-- **attention first** – terminals waiting for you float to the top, then ones
-  that are working, then idle shells. Ties keep the manual order.
+- **attention first** – a terminal jumps to the top when it starts waiting
+  for you, and then stays put: reading it, or its program working again,
+  does not move it. The next one that needs you lands above it, so the list
+  reads newest call for attention first. One that rings or finishes again
+  before you have read it goes back to the top. Terminals that have never asked
+  keep the manual order below. The time of each call is saved with the
+  terminal, so the order survives reloads and relaunches. (Until 2026-12-27
+  this mode re-sorted constantly by current state, so items jumped back
+  down once read.)
 
 ⌘1…⌘9 and next/previous follow whichever order is shown.
 

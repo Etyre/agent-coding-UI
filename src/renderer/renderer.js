@@ -178,8 +178,16 @@
     return false;
   }
 
-  function markAttention(s) {
-    if (!isRead(s)) s.attention = true;
+  // A terminal that newly wants you is stamped, so "attention first" can put
+  // the latest at the top. The stamp is kept by the host with the name and
+  // order, so the sidebar keeps its order across reloads and relaunches.
+  // `again` (a bell, a program ending) restamps one that is still unread:
+  // it has asked once more, so it goes back on top.
+  function markAttention(s, again = false) {
+    if (isRead(s) || (s.attention && !again)) return;
+    s.attention = true;
+    s.attentionAt = Date.now();
+    api.setPtyMeta(s.id, { attentionAt: s.attentionAt });
   }
 
   function clearIfRead(s) {
@@ -299,22 +307,16 @@
 
   // ---------- Ordering ----------
 
-  // Rank for "attention first": terminals that want you, then working ones,
-  // then idle shells. Ties keep the manual order.
-  function attentionRank(s) {
-    if (s.exited) return 4;
-    if (s.attention) return 0;
-    if (s.state === 'waiting') return 1;
-    if (s.state === 'running') return 2;
-    return 3;
-  }
-
   // The order the sidebar shows (and that ⌘1…9 / next / previous follow).
+  // "Attention first" is newest call for attention on top: a terminal jumps
+  // up when it wants you and then stays where it is, reading it or its
+  // program working does not move it, until another one jumps above it.
+  // Terminals that never asked keep the manual order below.
   function displayOrder() {
     if (sortMode !== 'attention') return terminals.slice();
     return terminals
       .map((t, i) => [t, i])
-      .sort((a, b) => attentionRank(a[0]) - attentionRank(b[0]) || a[1] - b[1])
+      .sort((a, b) => (b[0].attentionAt || 0) - (a[0].attentionAt || 0) || a[1] - b[1])
       .map(([t]) => t);
   }
 
@@ -431,8 +433,8 @@
     btn.classList.toggle('attention-first', mode === 'attention');
     btn.title =
       mode === 'attention'
-        ? 'Sort: terminals that need attention on top. Click for manual order (drag to reorder).'
-        : 'Sort: manual order (drag to reorder). Click to put terminals that need attention on top.';
+        ? 'Sort: the terminal that most recently needed you on top. Click for manual order (drag to reorder).'
+        : 'Sort: manual order (drag to reorder). Click to put the terminal that most recently needed you on top.';
     layoutList();
   }
 
@@ -519,6 +521,7 @@
       seenScreen: null, // screen text as of the last time the user read this terminal
       settleTimer: null,
       ignoreOutputUntil: 0,
+      attentionAt: meta.attentionAt || 0, // when it last asked for you (orders "attention first")
       restoredUntil: 0, // output that ends before this is the reattach repaint
       lastOutputAt: 0,
       // Restored by a new host from its snapshot and still at the shell: the
@@ -554,7 +557,7 @@
     term.onBell(() => {
       if (session.replaying) return; // a bell from long ago, in the scrollback
       setState(session, 'waiting');
-      markAttention(session);
+      markAttention(session, true);
       renderItem(session);
     });
     // Scrolling to the end of the output counts as having read it.
@@ -960,6 +963,9 @@
   function removeSession(s, kill) {
     const idx = terminals.indexOf(s);
     if (idx === -1) return;
+    // Where it sits on screen, so closing it selects the one below it there.
+    const before = visibleOrder();
+    const shownAt = before.indexOf(s);
     if (kill) api.killPty(s.id);
     clearTimeout(s.settleTimer);
     writeRenameDraft(s, null);
@@ -970,8 +976,8 @@
     s.li.remove();
     applyFilter(); // may leave nothing matching
     if (activeId === s.id) {
-      const shown = visibleOrder();
-      const next = shown.find((t) => terminals.indexOf(t) >= idx) || shown[shown.length - 1] || terminals[Math.min(idx, terminals.length - 1)];
+      const rest = before.filter((t) => t !== s);
+      const next = (shownAt >= 0 && (rest[shownAt] || rest[rest.length - 1])) || terminals[Math.min(idx, terminals.length - 1)];
       activeId = null;
       if (next) activate(next.id);
       else updateTitle();
@@ -1055,7 +1061,7 @@
       s.title = null;
       clearTimeout(s.settleTimer);
       // A program just finished while you were not looking: worth a look.
-      if (wasProgram) markAttention(s);
+      if (wasProgram) markAttention(s, true);
       s.state = 'idle';
     } else if (!wasProgram) {
       // The host resuming Claude after a restart: about twenty of them start

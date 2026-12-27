@@ -270,6 +270,23 @@ app.whenReady().then(async () => {
     out.R_dotForRealOutput = await dot();
     await js(`api.writePty(2, '\\x03')`); await sleep(500);
 
+    // O: "attention first" puts the latest terminal to need you on top and
+    // leaves it there once read; the next one lands above it; a reload keeps it.
+    const order = `return [...document.querySelectorAll('#terminal-list li')].map((li) => li.dataset.id).join()`;
+    const ring = (id) => js(`${PRE} li(1).click(); await sleep(100); api.writePty(${id}, 'python3 -c "import time,sys; time.sleep(0.3); sys.stdout.write(chr(7)); sys.stdout.flush(); time.sleep(4)"\\r')`);
+    menu('Sort Sidebar: Attention First / Manual'); await sleep(200);
+    await ring(3); await sleep(1500);
+    out.O_jumped = (await js(order)).split(',')[0];
+    await js(`${PRE} li(3).click()`); await sleep(400); // read it
+    out.O_staysAfterRead = (await js(order)).split(',')[0];
+    await sleep(4000); // its program ends: still no move
+    await ring(4); await sleep(1500);
+    out.O_next = (await js(order)).split(',').slice(0, 2).join();
+    await wc.reload(); await sleep(500); await waitBoot(); await sleep(2500);
+    out.O_afterReload = (await js(order)).split(',').slice(0, 2).join();
+    await sleep(3000);
+    menu('Sort Sidebar: Attention First / Manual'); await sleep(200);
+
     // F: a terminal that fails to start must not leave a blank pane over the others.
     ipcMain.removeHandler('pty:create');
     ipcMain.handle('pty:create', () => { throw new Error('boom'); });
@@ -319,6 +336,10 @@ app.whenReady().then(async () => {
   W(['W_end', 'the first window is back to its four terminals'], moved);
   check('a late, different repaint after a reload earns no dot', out.R_noDotAfterReload === false, out.R_noDotAfterReload);
   check('real output after the reload still earns a dot', out.R_dotForRealOutput === true, out.R_dotForRealOutput);
+  check('a terminal that needs you jumps to the top', out.O_jumped === '3', out.O_jumped);
+  check('and stays there once read', out.O_staysAfterRead === '3', out.O_staysAfterRead);
+  check('the next one to need you lands above it', out.O_next === '4,3', out.O_next);
+  check('the attention order survives a reload', out.O_afterReload === '4,3', out.O_afterReload);
   check('a terminal that fails to start leaves no empty pane behind', out.F_afterFailedCreate && out.F_afterFailedCreate.panes === 4 && out.F_afterFailedCreate.visible === 1, out.F_afterFailedCreate);
   console.log(failed ? `${failed} check(s) failed` : 'all checks passed');
   finish();
